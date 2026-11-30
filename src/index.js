@@ -94,6 +94,7 @@ export {
 // needs-reconfirm; the state vocabulary ships with it).
 export {
   credentialBindingChanged, CREDENTIAL_STATES,
+  CREDENTIAL_PROMPT_SCENARIOS, CREDENTIAL_PROMPT_FIELD_LIMITS,
 } from './extension-composition.js';
 
 // ---------- public descriptor + skill-instance contract (M3b review R1) ----------
@@ -235,6 +236,7 @@ export function harnessCapabilities() {
   declaration.capabilities.tokenCalibrationSnapshot = true; // tokenCalibration / restoreTokenCalibration
   declaration.capabilities.wheelOnlyPlugins = true;     // D10: no source-text plugin payloads, no PluginRuntimeProvider seam
   declaration.capabilities.capabilityCredentials = true; // C3: credentials in capability descriptors, credential state, credentialBindingChanged
+  declaration.capabilities.credentialPrompts = true; // credentials[].prompt (firstConnect / credentialRejected copy): validated, projected, never part of the binding
   declaration.capabilities.persistentApprovalGrants = true; // C3: scope 'persistent' + persistentGrants port
   declaration.capabilities.capabilityMcp = true; // C3 phase-2 §10.2: mcp endpoint fields, validateMcpBinding, approval 'elicitation' kind
 

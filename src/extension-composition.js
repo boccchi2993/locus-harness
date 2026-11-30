@@ -487,7 +487,89 @@ function hostIsPublicDnsName(host) {
 // needs-connection: a registered credential binding is not a connection.
 const CREDENTIAL_STATES = Object.freeze(['connected', 'needs-connection', 'needs-reconfirm']);
 const CREDENTIAL_DEFAULT_STATE = 'needs-connection';
-const CREDENTIAL_FIELDS = Object.freeze(['name', 'label', 'description', 'origin', 'pathPrefix', 'header', 'scheme']);
+const CREDENTIAL_FIELDS = Object.freeze(['name', 'label', 'description', 'origin', 'pathPrefix', 'header', 'scheme', 'prompt']);
+
+// ---------- credential prompts ----------
+// OPTIONAL copy a package may ship for the two connection moments the
+// Product renders: `firstConnect` (the credential was never connected)
+// and `credentialRejected` (the service refused the connected value).
+// Copy ONLY — where the value travels, the permission scope, the save
+// option, the confirm button and every OAuth address stay Locus-controlled
+// and are never read from here. Every field is optional and length-
+// capped plain text (code points; description and helpText may wrap with
+// LF); an absent field falls back to the existing label / description and
+// the generic UI copy. Prompts are NOT part of the binding: a prompt edit
+// never trips credentialBindingChanged (a copy upgrade keeps the user's
+// connection), and a credential without `prompt` normalizes to exactly the
+// legacy seven keys so old packages keep byte-identical descriptors.
+const CREDENTIAL_PROMPT_SCENARIOS = Object.freeze(['firstConnect', 'credentialRejected']);
+const CREDENTIAL_PROMPT_FIELD_LIMITS = Object.freeze({ title: 80, description: 500, inputLabel: 80, helpText: 600 });
+const CREDENTIAL_PROMPT_MULTILINE = Object.freeze(['description', 'helpText']);
+const CONTROL_CHARS_SINGLE_LINE = /[\u0000-\u001f\u007f]/;
+const CONTROL_CHARS_MULTILINE = /[\u0000-\u0009\u000b-\u001f\u007f]/; // LF allowed
+
+// Validate + normalize the optional `prompt` object. Returns a frozen
+// { scenario: { field } } carrying ONLY the declared, non-empty scenarios,
+// or undefined when nothing usable was declared.
+function validateCredentialPrompt(raw, at) {
+  if (raw === undefined || raw === null) return undefined;
+  if (typeof raw !== 'object' || Array.isArray(raw)) {
+    throw extensionDescriptorError(at + ': "prompt" must be an object when present, got '
+      + JSON.stringify(raw === null ? null : Array.isArray(raw) ? 'array' : typeof raw));
+  }
+  for (const key of Object.keys(raw)) {
+    if (!CREDENTIAL_PROMPT_SCENARIOS.includes(key)) {
+      throw extensionDescriptorError(at + ': "prompt" has unknown scenario "' + key
+        + '" (supported: ' + CREDENTIAL_PROMPT_SCENARIOS.join(', ') + ')');
+    }
+  }
+  const out = {};
+  for (const scenario of CREDENTIAL_PROMPT_SCENARIOS) {
+    const scene = raw[scenario];
+    if (scene === undefined || scene === null) continue;
+    if (typeof scene !== 'object' || Array.isArray(scene)) {
+      throw extensionDescriptorError(at + ': "prompt.' + scenario + '" must be an object when present, got '
+        + JSON.stringify(scene === null ? null : Array.isArray(scene) ? 'array' : typeof scene));
+    }
+    for (const key of Object.keys(scene)) {
+      if (!Object.prototype.hasOwnProperty.call(CREDENTIAL_PROMPT_FIELD_LIMITS, key)) {
+        throw extensionDescriptorError(at + ': "prompt.' + scenario + '" has unknown field "' + key
+          + '" (supported: ' + Object.keys(CREDENTIAL_PROMPT_FIELD_LIMITS).join(', ') + ')');
+      }
+    }
+    const fields = {};
+    for (const field of Object.keys(CREDENTIAL_PROMPT_FIELD_LIMITS)) {
+      const value = scene[field];
+      if (value === undefined) continue;
+      const where = '"prompt.' + scenario + '.' + field + '"';
+      const limit = CREDENTIAL_PROMPT_FIELD_LIMITS[field];
+      if (typeof value !== 'string') {
+        throw extensionDescriptorError(at + ': ' + where + ' must be a string when present, got '
+          + JSON.stringify(value === null ? null : typeof value));
+      }
+      const length = Array.from(value).length;
+      if (length > limit) {
+        throw extensionDescriptorError(at + ': ' + where + ' is ' + length + ' characters, over the '
+          + limit + '-character limit');
+      }
+      if (!value.trim()) {
+        throw extensionDescriptorError(at + ': ' + where + ' must not be blank (omit it to use the default copy)');
+      }
+      const control = CREDENTIAL_PROMPT_MULTILINE.includes(field)
+        ? CONTROL_CHARS_MULTILINE : CONTROL_CHARS_SINGLE_LINE;
+      const hit = control.exec(value);
+      if (hit) {
+        const cp = hit[0].codePointAt(0).toString(16).toUpperCase().padStart(4, '0');
+        throw extensionDescriptorError(at + ': ' + where + ' must be plain text'
+          + (CREDENTIAL_PROMPT_MULTILINE.includes(field) ? ' (line breaks allowed, no other control characters)' : ' (no control characters)')
+          + ', found U+' + cp);
+      }
+      fields[field] = value;
+    }
+    if (Object.keys(fields).length) out[scenario] = Object.freeze(fields);
+  }
+  return Object.keys(out).length ? Object.freeze(out) : undefined;
+}
 
 // Validate + normalize ONE credential binding of a capability descriptor.
 // Errors name the capability id, the credential index and the field.
@@ -553,7 +635,11 @@ function validateCredentialBinding(raw, capabilityId, index) {
     throw extensionDescriptorError(at + ': "scheme" (when present) must be exactly "Bearer", got '
       + JSON.stringify(raw.scheme));
   }
-  return Object.freeze({
+  const prompt = validateCredentialPrompt(raw.prompt, at);
+  // `prompt` is appended LAST and only when declared: a credential without
+  // it normalizes to exactly the legacy seven keys (old packages keep
+  // byte-identical descriptors and locks).
+  const normalized = {
     name: name,
     label: raw.label,
     description: typeof raw.description === 'string' ? raw.description : '',
@@ -561,7 +647,9 @@ function validateCredentialBinding(raw, capabilityId, index) {
     pathPrefix: pathPrefix,
     header: headerLower,
     scheme: raw.scheme === undefined ? null : raw.scheme,
-  });
+  };
+  if (prompt !== undefined) normalized.prompt = prompt;
+  return Object.freeze(normalized);
 }
 
 // ---------- Capability descriptor ----------
@@ -843,16 +931,22 @@ class CapabilityManager {
         // state — the settings UI renders credentials + Connect on
         // disabled and failed capabilities too. Fresh objects each call
         // (same shape as the TaskEnvironment snapshot entries).
-        credentials: cap.credentials.map((c) => ({
-          name: c.name,
-          label: c.label,
-          description: c.description,
-          origin: c.origin,
-          pathPrefix: c.pathPrefix,
-          header: c.header,
-          scheme: c.scheme,
-          state: this._credentialStates.get(c.name) || CREDENTIAL_DEFAULT_STATE,
-        })),
+        credentials: cap.credentials.map((c) => {
+          const entry = {
+            name: c.name,
+            label: c.label,
+            description: c.description,
+            origin: c.origin,
+            pathPrefix: c.pathPrefix,
+            header: c.header,
+            scheme: c.scheme,
+            state: this._credentialStates.get(c.name) || CREDENTIAL_DEFAULT_STATE,
+          };
+          // Credential prompts ride along ONLY when declared, so the
+          // legacy entry shape is unchanged for old packages.
+          if (c.prompt !== undefined) entry.prompt = c.prompt;
+          return entry;
+        }),
       });
     }
     return out;
@@ -1400,16 +1494,20 @@ class CapabilityManager {
       // C3: credential BINDINGS are catalog facts (safe routing metadata,
       // never secret values) — every snapshot capability carries them with
       // their current connection state, error-state capabilities included.
-      const credentials = this._freeze(cap.credentials.map((c) => ({
-        name: c.name,
-        label: c.label,
-        description: c.description,
-        origin: c.origin,
-        pathPrefix: c.pathPrefix,
-        header: c.header,
-        scheme: c.scheme,
-        state: this._credentialStates.get(c.name) || CREDENTIAL_DEFAULT_STATE,
-      })));
+      const credentials = this._freeze(cap.credentials.map((c) => {
+        const entry = {
+          name: c.name,
+          label: c.label,
+          description: c.description,
+          origin: c.origin,
+          pathPrefix: c.pathPrefix,
+          header: c.header,
+          scheme: c.scheme,
+          state: this._credentialStates.get(c.name) || CREDENTIAL_DEFAULT_STATE,
+        };
+        if (c.prompt !== undefined) entry.prompt = c.prompt;
+        return entry;
+      }));
       if (entry.state === 'error') {
         // A capability whose local resolution failed contributes nothing
         // but its (honest) error record.
@@ -1592,6 +1690,7 @@ class CapabilityManager {
 export {
   CapabilityManager, SkillSourceStore, pythonExtensionKeyOf,
   validatePluginPayload, credentialBindingChanged, CREDENTIAL_STATES,
+  CREDENTIAL_PROMPT_SCENARIOS, CREDENTIAL_PROMPT_FIELD_LIMITS,
   EXTENSION_ID_PATTERN, EXTENSION_PY_MODULE_PATTERN,
   CAPABILITY_CATALOG, PLUGIN_CATALOG, SKILL_CATALOG, MCP_CATALOG,
 };
