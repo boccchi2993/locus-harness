@@ -35,6 +35,10 @@ const SUITES = [
   // C3 credential bindings in capability descriptors (validation, cross-
   // capability name uniqueness, credential state, snapshot entries)
   'capability-credentials.test.cjs',
+  // credentials[].prompt (firstConnect / credentialRejected copy): plain-
+  // text limits, fallback rule, legacy byte-identical descriptors, "copy is
+  // not binding", listCapabilities / TaskEnvironment projection
+  'capability-credential-prompts.test.cjs',
   // wheel-only plugins (D10 §6): no source-text payloads, no provider seam
   'wheel-only-plugins.test.mjs',
   // public-entry contract surface (M3b review R1: the descriptor validators
