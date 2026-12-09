@@ -24,6 +24,7 @@ const SUITES = [
   // wrap-up reminders + abort/truncation wording)
   'task-limits.test.mjs',
   'tool-budget.test.mjs',
+  'host-model-integration.test.mjs',
   // approval
   'approval.test.mjs',
   // C3 persistent approval grants (scope 'persistent' + the persistentGrants port)

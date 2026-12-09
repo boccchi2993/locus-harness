@@ -56,7 +56,7 @@ function newSession(overrides) {
 const WS_A = { name: 'A' };
 // The exact owner-specified wording (2026-10-31): a wording drift here is
 // a regression — user-facing continue/abort flows depend on it.
-const REMINDER_10 = "[Harness Notice] Remaining tool calls: 10. If the task is unfinished, call the built-in MCP tool `mcp call harness renew_tool_budget '{}'` to add 64 tool calls.";
+const REMINDER_10 = '[Harness Notice] Remaining tool calls: 10. If the task is unfinished, call the built-in MCP tool `renew_tool_budget` to add 64 tool calls.';
 const ABORT = (n) => '已达到本任务的工具调用上限（' + n + ' 次），任务已暂停。发送“继续”可以在同一对话里接着做；也可以在设置中调高上限。';
 const TRUNCATED_ARGS = '工具调用参数不完整：本轮输出达到了输出上限（max_tokens），参数被截断。'
   + '请把大文件分多次写入（每次一个较小的文件或片段），或在设置中调高“单次回复输出上限”。';

@@ -578,7 +578,7 @@ async function run() {
     check('N1e assistant rawMessage (provider-native) kept in history',
       session.history[1] === rawAssistant);
     check('N1f model request advertises the provider-neutral registry tools',
-      Array.isArray(bodies[0].tools) && bodies[0].tools.length === 2
+      JSON.stringify(bodies[0].tools.map(({ name }) => name)) === '["bash","cloud_bash","renew_tool_budget"]'
       && bodies[0].tools[0].name === 'bash' && bodies[0].tools[0].inputSchema.required[0] === 'input',
       JSON.stringify(bodies[0].tools && bodies[0].tools.map((t) => t.name)));
     check('N1g neutral result was sent back on the wire of request 2',
@@ -857,11 +857,11 @@ async function run() {
 
   // ---------- MT. max_tokens is user configuration (DECISIONS.md D5) ----------
   {
-    // MT1: absent maxTokens → the 8192 default reaches the wire
+    // MT1: absent maxTokens leaves the model request option unset.
     const seen1 = [];
     const s1 = newSession({ modelClient: async (body) => { seen1.push(body); return FINAL; } });
     await s1.session.run('task', { workspace: WS_A });
-    check('MT1 default max_tokens is 8192', seen1.length === 1 && seen1[0].max_tokens === 8192,
+    check('MT1 max_tokens is omitted without a setting', seen1.length === 1 && !Object.hasOwn(seen1[0], 'max_tokens'),
       seen1[0] && seen1[0].max_tokens);
 
     // MT2: explicit maxTokens is passed through verbatim
@@ -888,6 +888,7 @@ async function run() {
     // hint; the failed request is NOT resent (HTTP errors never are)
     let calls4 = 0;
     const { session: s4, events } = newSession({
+      maxTokens: 8192,
       modelClient: async () => {
         calls4++;
         const e = new Error('max_tokens is too large');
@@ -910,12 +911,13 @@ async function run() {
     s5.session.setMaxTokens(1024);
     await s5.session.run('task 2', { workspace: WS_A });
     check('MT5 setMaxTokens takes effect on the next task', seen5.length === 2
-      && seen5[0] === 8192 && seen5[1] === 1024, JSON.stringify(seen5));
+      && seen5[0] === undefined && seen5[1] === 1024, JSON.stringify(seen5));
 
     // MT6: a mid-task setMaxTokens must not touch the running task — run()
     // snapshot the value once at task start
     const seen6 = [];
     const s6 = newSession({
+      maxTokens: 4096,
       modelClient: (() => { let n = 0; return async (body) => {
         seen6.push(body.max_tokens);
         if (++n === 1) { s6.session.setMaxTokens(1024); return TOOL_CALL; }
@@ -924,7 +926,7 @@ async function run() {
     });
     await s6.session.run('task', { workspace: WS_A });
     check('MT6 mid-task setMaxTokens leaves both requests at the task-start value', seen6.length === 2
-      && seen6[0] === 8192 && seen6[1] === 8192
+      && seen6[0] === 4096 && seen6[1] === 4096
       && s6.session.maxTokens === 1024, JSON.stringify(seen6) + ' session.maxTokens=' + s6.session.maxTokens);
 
     // MT7: setMaxTokens rejects invalid values and keeps the previous one

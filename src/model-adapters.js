@@ -356,10 +356,13 @@ function orderedEntries(items) {
   return [...items.entries()].sort(([a], [b]) => a - b);
 }
 
-// Gateways send both deltas and repeated (or cumulative) metadata.
+// Preserve the protocol's delta semantics for differing fragments. Some
+// gateways repeat the full metadata, so an exact repeat of the assembled
+// value is a no-op. Prefix overlap alone cannot distinguish a cumulative
+// update from a legitimate fragment.
 function mergeToolMetadata(current, part) {
   if (typeof part !== 'string' || !part || part === current) return current;
-  return part.startsWith(current) ? part : current + part;
+  return current + part;
 }
 
 function createChatStream() {

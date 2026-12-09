@@ -86,8 +86,8 @@ async function run() {
   {
     const { session } = newSession();
     session.setContextWindow(100000);
-    check('CW3 default bytes/token=2 → floor((100000-8192)*2*0.9)',
-      session.effectiveRequestBudgetBytes() === 165254,
+    check('CW3 default bytes/token=2 with no explicit output setting → floor(100000*2*0.9)',
+      session.effectiveRequestBudgetBytes() === 180000,
       'got ' + session.effectiveRequestBudgetBytes());
   }
 
@@ -156,6 +156,7 @@ async function run() {
     let calls = 0;
     const events = [];
     const { session } = newSession({
+      maxTokens: 8192,
       modelClient: async () => { calls++; return FINAL; },
       emit: (e) => events.push(e),
     });
@@ -201,6 +202,7 @@ async function run() {
     let calls = 0;
     let h = null;
     h = newSession({
+      maxTokens: 8192,
       modelClient: async () => {
         calls++;
         if (calls === 1) { h.session.setContextWindow(9000); return TOOL_CALL; }
@@ -243,6 +245,7 @@ async function run() {
     const events = [];
     const session = new AgentSession({
       modelClient: async (body) => { modelCalls.push(body); return FINAL; },
+      maxTokens: 8192,
       toolPort: asToolPort(async () => ({ output: 'ok', success: true })),
       buildSystemPrompt: () => 'SYSTEM',
       emit: (e) => events.push(e),
@@ -272,6 +275,7 @@ async function run() {
   {
     const events = [];
     const { session } = newSession({
+      maxTokens: 8192,
       emit: (e) => events.push(e),
     });
     session.setContextWindow(8193); // one token above maxTokens → effective budget floor(1*2*0.9)=1

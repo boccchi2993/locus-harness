@@ -94,15 +94,15 @@ test('DeepSeek Chat streams reasoning and interleaved calls and reconstructs rep
   assert.deepEqual(seen.filter(({ type }) => type === 'reasoning_delta').map(({ delta }) => delta), ['First', ' second']);
 });
 
-test('Chat deduplicates repeated tool metadata and preserves split or cumulative fields', async () => {
+test('Chat deduplicates exact tool metadata repeats and appends distinct prefix-sharing deltas', async () => {
   const wire = event(chunk({ tool_calls: [
     { index: 0, id: 'call_1', function: { name: 'bash', arguments: '{"input":' } },
-    { index: 1, id: 'call_', function: { name: 'cloud_' } },
+    { index: 1, id: 'call_', function: { name: 'read_' } },
   ] })) + event(chunk({ tool_calls: [
     { index: 0, id: 'call_1', function: { name: 'bash' } },
-    { index: 1, id: '2', function: { name: 'bash', arguments: '{"input":' } },
+    { index: 1, id: 'call_2', function: { name: 'read_record', arguments: '{"input":' } },
   ] })) + event(chunk({ tool_calls: [
-    { index: 1, id: 'call_2_full', function: { name: 'cloud_bash', arguments: '"review"}' } },
+    { index: 1, id: 'call_call_2', function: { name: 'read_read_record', arguments: '"review"}' } },
     { index: 0, id: 'call_1', function: { name: 'bash', arguments: '"list"}' } },
   ] }, 'tool_calls')) + done;
   const { client } = fixture({ response: sse(wire) });
@@ -110,10 +110,10 @@ test('Chat deduplicates repeated tool metadata and preserves split or cumulative
   const reply = await client.call(body, { onDelta: (delta) => events.push(delta) });
   assert.deepEqual(reply.toolCalls, [
     { id: 'call_1', name: 'bash', input: { input: 'list' }, argumentsError: null },
-    { id: 'call_2_full', name: 'cloud_bash', input: { input: 'review' }, argumentsError: null },
+    { id: 'call_call_2', name: 'read_read_record', input: { input: 'review' }, argumentsError: null },
   ]);
   assert.deepEqual(reply.rawMessage.tool_calls.map(({ id, function: fn }) => [id, fn.name]), [
-    ['call_1', 'bash'], ['call_2_full', 'cloud_bash'],
+    ['call_1', 'bash'], ['call_call_2', 'read_read_record'],
   ]);
   assert.deepEqual(events.filter(({ type, index }) => type === 'tool_call_delta' && index === 0).map(({ delta }) => delta),
     ['{"input":', '"list"}']);

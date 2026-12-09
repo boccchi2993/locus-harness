@@ -24,6 +24,7 @@
 // name, and the factories / declaration below reference these values.
 import { TASK_OUTCOME_REASONS } from './task-runner.js';
 import { AgentSession, HISTORY_BUDGET_BYTES, MAX_TOOL_ITERATIONS } from './agent.js';
+import { RENEWAL_TOOL } from './tool-budget.js';
 import { ApprovalController, APPROVAL_KINDS } from './approval.js';
 import { ModelCapabilityRegistry } from './capabilities.js';
 import { CapabilityManager } from './extension-composition.js';
@@ -195,6 +196,7 @@ export function harnessCapabilities() {
   declaration.ports.toolPort = Object.freeze({
     version: 1,
     snapshot: 'per-task-frozen-transportable-json',
+    hostTools: Object.freeze([RENEWAL_TOOL.name]),
   });
 
   // descriptionPort — OPTIONAL consumer: a session without one simply

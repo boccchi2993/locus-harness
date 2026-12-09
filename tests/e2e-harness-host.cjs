@@ -109,7 +109,7 @@ async function main() {
     check('T1 the full native tool task ran (events, execution, replay history)',
       nat.chain === 'task_start,tool_call,tool_result,assistant_text,task_end'
       && nat.execs.length === 1 && nat.execs[0][0] === 'lookup' && nat.execs[0][1] === 'q1'
-      && nat.requestTools.length === 1 && nat.requestTools[0] === 'lookup'
+      && nat.requestTools.join(',') === 'lookup,renew_tool_budget'
       && nat.historyRoles.join(',') === 'user,assistant,tool_result,assistant'
       && nat.toolCallId === 't1'
       && nat.finalText === 'final answer after tool',

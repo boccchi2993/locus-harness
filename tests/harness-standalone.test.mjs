@@ -94,8 +94,8 @@ async function main() {
     check('H2 prompt claims NO curl', !/curl/i.test(system));
     check('H2 prompt claims NO /mnt paths', !system.includes('/mnt'));
     check('H2 prompt claims NO shell capability text', !system.includes('Unix-like compatibility shell'));
-    check('H2 model tools = exactly the snapshot definition',
-      Array.isArray(bodies[0].tools) && bodies[0].tools.length === 1
+    check('H2 model tools include the injected snapshot and the default host renewal',
+      bodies[0].tools.length === 2 && bodies[0].tools[1].name === 'renew_tool_budget'
       && bodies[0].tools[0].name === 'lookup' && bodies[0].tools[0].inputSchema.type === 'object',
       JSON.stringify(bodies[0].tools));
     check('H2 the text-fallback example names the snapshot tool, not bash',
@@ -317,11 +317,12 @@ async function main() {
       && !bodies[0].system.includes('MUTATED') && !bodies[0].system.includes('extra'),
       bodies[0].system.slice(0, 120));
     check('H5 the running task kept its frozen snapshot (request.tools)',
-      bodies[0].tools.length === 1 && bodies[0].tools[0].name === 'lookup',
+      bodies[0].tools.map((t) => t.name).join(',') === 'lookup,renew_tool_budget',
       JSON.stringify(bodies[0].tools));
     await session.run('task two', {});
     check('H5 the next task reads fresh definitions',
-      bodies[1].tools.length === 2 && bodies[1].system.includes('The MUTATED description.'),
+      bodies[1].tools.map((t) => t.name).join(',') === 'lookup,extra,renew_tool_budget'
+      && bodies[1].system.includes('The MUTATED description.'),
       JSON.stringify(bodies[1].tools && bodies[1].tools.map((t) => t.name)));
   }
 

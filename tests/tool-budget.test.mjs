@@ -48,6 +48,7 @@ function fixture(script, settings = {}) {
         if (input === 'business-status') return { success: true, status: 'error', output: 'record unavailable' };
         if (input === 'business-failure') return { success: false, output: 'record unavailable' };
         if (input === 'business-zero') return { exitCode: 0, output: 'ordinary tool result' };
+        if (input === 'mcp servers') return { success: true, output: 'records  connected  Record service' };
         return { success: true, exitCode: input === 'business-exit' ? 7 : 0, output: 'ordinary tool result' };
       },
     },
@@ -69,8 +70,8 @@ test('native and fallback renewals default to unlimited, add exactly 64, and sta
   assert.equal(f.session.maxToolCalls, 128);
   assert.equal(f.session.limitRenewals, false);
   assert.equal(f.session.maxRenewals, 2);
-  assert.equal(f.requests[0].system.includes(renew), true);
-  assert.deepEqual(f.requests[0].tools.map(({ name }) => name), ['bash', 'cloud_bash']);
+  assert.match(f.requests[0].system, /Call `renew_tool_budget` with an empty object/);
+  assert.deepEqual(f.requests[0].tools.map(({ name }) => name), ['bash', 'cloud_bash', 'renew_tool_budget']);
   assert.deepEqual(f.renewals().map(({ approved, reason, addedToolCalls, remaining, renewalsUsed }) =>
     [approved, reason, addedToolCalls, remaining, renewalsUsed]), [
     [true, 'approved', 64, 192, 1], [true, 'approved', 64, 256, 2],
@@ -178,6 +179,19 @@ test('the reserved renewal route diagnoses malformed inputs without sending them
   assert.match(f.results()[0].output, /for renew_tool_budget: expected \{\}.*"details" \(string\)/);
   assert.doesNotMatch(JSON.stringify(f.events), /PRIVATE_DETAIL/);
   assert.equal(f.renewals()[2].remaining, 192);
+});
+
+test('MCP server, tool, and schema discovery surface the host control with existing remote servers', async () => {
+  const f = fixture([...repeat('business-exit', 9), 'mcp servers', ['mcp tools harness'],
+    'mcp describe harness renew_tool_budget', 'business-exit', renew]);
+  await f.session.run('Review records');
+  const [servers, tools, description] = f.results().slice(9, 12);
+  assert.match(servers.output, /^harness  ready  Harness built-in tools\nrecords  connected  Record service$/);
+  assert.match(tools.output, /^renew_tool_budget  Request 64 additional business tool calls/);
+  assert.deepEqual(JSON.parse(description.output).inputSchema, { type: 'object', properties: {}, additionalProperties: false });
+  assert.deepEqual(f.executions.map(({ input }) => input), [...repeat('business-exit', 9), 'mcp servers', 'business-exit']);
+  assert.deepEqual(f.renewals().map(({ reason, remaining, consecutiveErrors }) => [reason, remaining, consecutiveErrors]),
+    [['consecutive_errors', 118, 10]]);
 });
 
 test('renewal settings are snapshotted per run and a mixed batch can spend an approved renewal immediately', async () => {

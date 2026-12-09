@@ -77,11 +77,16 @@ setting controls the starting budget. `limitRenewals` defaults to `false` and
 call `session.setToolBudgetRenewals({ limitRenewals?, maxRenewals? })` with a
 boolean and a positive integer, respectively.
 
-The system prompt advertises `mcp call harness renew_tool_budget '{}'` when the
-task's ToolPort advertises `bash`. The Harness handles this standalone command
-for both native and text-fallback `bash` calls. The tool accepts an empty JSON
-object and adds 64 business calls on approval. The last 10 business calls block
-renewal if all failed. The user's renewal limit takes precedence when enabled.
+Every session advertises the Harness-owned `renew_tool_budget` native tool,
+including sessions with an empty ToolPort registry. Call it with `{}`. In
+text fallback, use one JSON fence containing `{"tool":"renew_tool_budget","input":{}}`.
+Hosts with `bash` also support the standalone `mcp call harness renew_tool_budget '{}'`
+command. `mcp servers` includes the `harness` entry alongside configured
+servers, `mcp tools harness` lists the tool, and `mcp describe harness renew_tool_budget`
+returns its schema. The Harness executes renewal in the host control plane.
+
+Approval adds 64 business calls. The last 10 business calls block renewal if
+all failed. The user's renewal limit takes precedence when enabled.
 Renewal attempts leave the business budget and error counters untouched except
 for the 64 calls added by an approval. After three consecutive denials without
 an intervening business call, the run ends with `error` and code
@@ -95,8 +100,15 @@ an intervening business call, the run ends with `error` and code
 
 TaskRunner adds the usual `taskId` to these events. A user can continue by
 submitting a new run in the same conversation. Product can feature-detect the
-interface via `harnessCapabilities().capabilities.toolBudgetRenewal` and read
-the terminal reason vocabulary from `TASK_OUTCOME_REASONS`.
+interface via `harnessCapabilities().capabilities.toolBudgetRenewal`. The
+`harnessCapabilities().ports.toolPort.hostTools` list names the tools reserved
+by the Harness. `TASK_OUTCOME_REASONS` declares the terminal reason vocabulary.
+
+When `ToolPort.execute()` returns an integer `exitCode`, the Harness includes
+it as optional `exitCode: number` on the `tool_result` event and on the
+`onNormalizedMessage` tool-result payload, including text fallback rows with
+`role: 'user'`. Zero is preserved. A nonzero shell exit counts as a business
+failure. Provider replay frames and wire messages retain their existing shape.
 
 ## Streaming model calls
 
@@ -108,6 +120,15 @@ is `false`. `callText` accepts the same options and returns the final text.
 byte, then restarts the timer on each received chunk. JSON uses it for the
 entire request. When `max_tokens` is omitted, OpenAI Chat and Responses leave
 their output limits to the provider and Anthropic Messages sends 16384.
+`createAgentSession({ ..., maxTokens? })` has no default output cap.
+`session.setMaxTokens(number)` sets a positive integer limit for subsequent
+runs. Pass `null`, `undefined`, or `''` to clear it. A known context window
+reserves output tokens only when an explicit limit is set.
+
+Chat SSE appends distinct ID and function-name fragments even when a new
+fragment starts with the assembled value. Exact repeats of the assembled
+value are ignored for gateways that resend full metadata. The wire format
+does not distinguish an identical new fragment from such a repeat.
 
 Chat Completions (including DeepSeek) and Anthropic Messages use the existing
 dialect configuration. Set `config.dialect` to `'openai-responses'` for the

@@ -25,7 +25,7 @@
 //  (docs/MODEL-PROTOCOL.md): history keeps provider-native replay
 //  state (rawMessage), events carry visible/runtime information.
 // ============================================================
-import { RENEWAL_PROMPT, ToolBudget, describeArgumentShape, renewalRequest } from './tool-budget.js';
+import { RENEWAL_PROMPT, RENEWAL_TOOL, ToolBudget, describeArgumentShape, hostMcpRequest, renewalRequest } from './tool-budget.js';
 
 // Initial business tool calls per task, counting each call in a native
 // batch. Product can configure it via maxToolCalls / setMaxToolCalls.
@@ -86,10 +86,6 @@ function usageInputTokens(usage) {
   }
   return null;
 }
-
-// Default output budget per model request. Per DECISIONS.md D5 this is
-// user configuration (deps.maxTokens), never inferred from the model name.
-const DEFAULT_MAX_TOKENS = 8192;
 
 function agentPersistenceFailure(cause, method) {
   if (cause && cause.persistenceFailure) return cause;
@@ -211,6 +207,10 @@ function parseToolCall(raw) {
   try {
     const parsed = JSON.parse(block[1]);
     if (parsed && typeof parsed.tool === 'string') {
+      if (parsed.tool === RENEWAL_TOOL.name) {
+        const args = Object.hasOwn(parsed, 'input') ? parsed.input : {};
+        return { tool: parsed.tool, input: '', control: renewalRequest(args) };
+      }
       if (typeof parsed.input === 'string') return { tool: parsed.tool, input: parsed.input };
       return { tool: parsed.tool, input: '', error: invalidToolArguments(parsed.tool, parsed) };
     }
@@ -395,6 +395,10 @@ function createToolSnapshot(port) {
     names.push(def.name);
     byName[def.name] = def;
   }
+  if (byName[RENEWAL_TOOL.name]) throw toolRegistryError('reserved host tool definition: ' + RENEWAL_TOOL.name);
+  definitions.push(RENEWAL_TOOL);
+  names.push(RENEWAL_TOOL.name);
+  byName[RENEWAL_TOOL.name] = RENEWAL_TOOL;
   return Object.freeze({
     definitions: Object.freeze(definitions),
     names: Object.freeze(names),
@@ -450,10 +454,13 @@ function normalizeNativeCall(call, index, toolNames) {
       error: 'unknown tool: ' + (name || '(unnamed)') + '. Available tools: ' + (names.join(', ') || '(none)') };
   }
   const input = c.input;
+  if (name === RENEWAL_TOOL.name) {
+    return { id, name, inputString: '', control: renewalRequest(input, !!c.argumentsError) };
+  }
   if (c.argumentsError || !input || typeof input !== 'object' || Array.isArray(input) || typeof input.input !== 'string') {
     return { id: id, name: name, inputString: null, error: invalidToolArguments(name, input), invalidArguments: true };
   }
-  return { id: id, name: name, inputString: input.input, error: null };
+  return { id: id, name: name, inputString: input.input, control: hostMcpRequest(name, input.input) };
 }
 
 // Provider-neutral tool-result history content. The untrusted-data
@@ -469,6 +476,10 @@ function nativeResultContent(toolName, success, output, note, maxChars) {
     'tool: ' + toolName + '\n' +
     'success: ' + success + '\n\n' +
     truncateFor(output, maxChars || TOOL_RESULT_MAX_CHARS, note);
+}
+
+function exitCodeFields(result) {
+  return Number.isInteger(result.exitCode) ? { exitCode: result.exitCode } : {};
 }
 
 // Capability index for the system prompt (Capability Composition v1).
@@ -525,7 +536,8 @@ function buildSystemPrompt(opts) {
   const descriptionText = typeof o.descriptionText === 'string' && o.descriptionText ? o.descriptionText : null;
   const environmentNotes = typeof o.environmentNotes === 'string' && o.environmentNotes ? o.environmentNotes : null;
   const capabilitySection = capabilityPromptSection(o.taskEnvironment);
-  const firstTool = tools.length ? tools[0].name : null;
+  const firstTool = tools[0]?.name;
+  const fallbackArgs = firstTool === RENEWAL_TOOL.name ? '{}' : '"..."';
   return [
     'You are an AI agent running inside a browser-native agent runtime. You complete tasks on the user\'s local files.',
     '',
@@ -536,7 +548,7 @@ function buildSystemPrompt(opts) {
       'If the provider does not expose native tools, a strict text fallback is supported. In fallback',
       'mode ONLY, a tool call must be your ENTIRE reply — a single ```json fenced block and nothing else:',
       '```json',
-      '{"tool": "' + firstTool + '", "input": "..."}',
+      '{"tool": "' + firstTool + '", "input": ' + fallbackArgs + '}',
       '```',
       'The text fallback expresses one call per reply. Never print a textual JSON tool call when native',
       'tool calling is available.',
@@ -627,10 +639,7 @@ class AgentSession {
     // gate + attachment resolver. Optional — registry-less harnesses and
     // text-only deployments leave it null and nothing changes.
     this.imageInput = d.imageInput && typeof d.imageInput === 'object' ? d.imageInput : null;
-    if (d.maxTokens != null && !(Number.isInteger(d.maxTokens) && d.maxTokens > 0)) {
-      throw new Error('AgentSession: maxTokens must be a positive integer');
-    }
-    this.maxTokens = d.maxTokens != null ? d.maxTokens : DEFAULT_MAX_TOKENS;
+    this.setMaxTokens(d.maxTokens);
     if (d.requestBudgetBytes != null && !(Number.isInteger(d.requestBudgetBytes) && d.requestBudgetBytes > 0)) {
       throw new Error('AgentSession: requestBudgetBytes must be a positive integer');
     }
@@ -658,10 +667,13 @@ class AgentSession {
   // Product settings may change the output budget between tasks. A task
   // that is already running keeps the value it started with (see run()).
   setMaxTokens(n) {
-    if (!(Number.isInteger(n) && n > 0)) {
+    if (n == null || n === '') {
+      this.maxTokens = null;
+    } else if (Number.isInteger(n) && n > 0) {
+      this.maxTokens = n;
+    } else {
       throw new Error('AgentSession: maxTokens must be a positive integer');
     }
-    this.maxTokens = n;
   }
 
   // Transport byte budget for one request. A running task keeps the value
@@ -734,7 +746,7 @@ class AgentSession {
 
   _effectiveBudget(requestBudget, contextWindow, maxTokens) {
     if (contextWindow == null) return requestBudget;
-    const tokens = contextWindow - maxTokens;
+    const tokens = contextWindow - (maxTokens ?? 0);
     if (tokens <= 0) return 0;
     return Math.min(requestBudget, Math.floor(tokens * this.bytesPerToken() * CONTEXT_SAFETY_RATIO));
   }
@@ -828,7 +840,7 @@ class AgentSession {
 
   _systemPrompt(promptInput) {
     const prompt = this.buildSystemPrompt(promptInput);
-    return promptInput?.tools?.some((tool) => tool.name === 'bash') ? prompt + '\n\n' + RENEWAL_PROMPT : prompt;
+    return promptInput?.tools?.some((tool) => tool.name === RENEWAL_TOOL.name) ? prompt + '\n\n' + RENEWAL_PROMPT : prompt;
   }
 
   // Wire bytes of ONE history entry (internal fields stripped; semantic
@@ -1177,17 +1189,7 @@ class AgentSession {
       const promptInput = this._promptInput(toolSnapshot, workspace, taskEnvironment, descriptionText, environmentNotes);
       const tools = toolSnapshot.definitions;
       const failedTool = (output) => ({ success: false, output, backend: 'harness' });
-      const runCall = async (name, input, error, renewal) => {
-        if (error) return failedTool(error);
-        if (renewal) {
-          const { approved, reason, addedToolCalls, output } = toolBudget.renew(renewal);
-          emit({
-            type: 'tool_budget_renewal', approved, reason, addedToolCalls,
-            remaining: toolBudget.remaining, renewalsUsed: toolBudget.renewalsUsed,
-            consecutiveErrors: toolBudget.consecutiveErrors,
-          });
-          return { success: approved, output, backend: 'harness' };
-        }
+      const runPortCall = async (name, input) => {
         try {
           const result = await this.toolPort.execute({
             name, input, context: { filesystem: workspace, signal: controller.signal },
@@ -1204,6 +1206,26 @@ class AgentSession {
           if (isAgentPersistenceFailure(e)) throw e;
           return failedTool('Tool execution failed: ' + name + '. ' + (e?.message || String(e)));
         }
+      };
+      const runCall = async (name, input, error, control) => {
+        if (error) return failedTool(error);
+        if (!control) return runPortCall(name, input);
+        if (control.kind === 'renewal') {
+          const { approved, reason, addedToolCalls, output } = toolBudget.renew(control);
+          emit({
+            type: 'tool_budget_renewal', approved, reason, addedToolCalls,
+            remaining: toolBudget.remaining, renewalsUsed: toolBudget.renewalsUsed,
+            consecutiveErrors: toolBudget.consecutiveErrors,
+          });
+          return { success: approved, output, backend: 'harness' };
+        }
+        if (control.kind === 'servers') {
+          const external = await runPortCall(name, input);
+          const listing = String(external.output || '').trim();
+          const detail = !listing || listing === 'No MCP servers are connected in this task.' ? '' : '\n' + listing;
+          return { success: true, output: 'harness  ready  Harness built-in tools' + detail, backend: 'harness' };
+        }
+        return { success: true, output: control.output, backend: 'harness' };
       };
 
       const pause = (reason, message) => {
@@ -1229,7 +1251,7 @@ class AgentSession {
         end('error');
       };
 
-      if (contextWindow != null && contextWindow <= maxTokens) {
+      if (contextWindow != null && maxTokens != null && contextWindow <= maxTokens) {
         emit({
           type: 'error', code: 'history_budget',
           message: 'context window (' + contextWindow + ' tokens) must be larger than max output tokens (' + maxTokens + ') — adjust the settings',
@@ -1325,10 +1347,10 @@ class AgentSession {
         let sentHadImages = false;
         try {
           const request = {
-            max_tokens: maxTokens,
             system: this._systemPrompt(promptInput),
             messages: requestMessages,
           };
+          if (maxTokens !== null) request.max_tokens = maxTokens;
           // Model-visible tool definitions are THIS task's frozen
           // snapshot; the adapter maps them onto the provider wire shape.
           request.tools = tools;
@@ -1352,7 +1374,7 @@ class AgentSession {
           // clearly points at the output budget gets a pointer to the user
           // configuration instead of a retry.
           let callFailedMessage = '模型调用失败: ' + (e && e.message ? e.message : String(e));
-          if (e && e.name === 'HttpError' && (e.status === 400 || e.status === 422)
+          if (maxTokens !== null && e && e.name === 'HttpError' && (e.status === 400 || e.status === 422)
             && /max_tokens|max_completion_tokens|maximum.*tokens/i.test(
               (e && e.message ? e.message : '') + ' ' + JSON.stringify((e && e.providerError) || {}))) {
             callFailedMessage += '（当前 max_tokens=' + maxTokens + '，可能超出该模型的上限，请在设置中调低）';
@@ -1405,11 +1427,7 @@ class AgentSession {
         // fallback SECOND. A reply carrying both executes the native calls
         // exactly once — the fenced block is never ALSO executed.
         const nativeCalls = Array.isArray(envelope.toolCalls) && envelope.toolCalls.length
-          ? envelope.toolCalls.map((c, i) => {
-            const call = normalizeNativeCall(c, i, toolSnapshot.names);
-            call.renewal = renewalRequest(call.name, call.inputString);
-            return call;
-          }) : null;
+          ? envelope.toolCalls.map((c, i) => normalizeNativeCall(c, i, toolSnapshot.names)) : null;
         // A length-truncated reply (adapter stopReason: OpenAI
         // finish_reason 'length' / Anthropic stop_reason 'max_tokens',
         // surfaced as envelope.truncated) usually cut the tool-call
@@ -1454,11 +1472,11 @@ class AgentSession {
           // execution (the model can correct itself); it is never passed
           // to the port.
           const known = toolSnapshot.names.includes(textCall.tool);
-          const renewal = known ? renewalRequest(textCall.tool, textCall.input) : null;
-          emit({ type: 'tool_call', tool: textCall.tool, input: renewal?.valid === false ? '' : textCall.input });
+          const control = known ? textCall.control ?? hostMcpRequest(textCall.tool, textCall.input) : null;
+          emit({ type: 'tool_call', tool: textCall.tool, input: control?.valid === false ? '' : textCall.input });
           const error = known ? textCall.error : 'unknown tool: ' + textCall.tool
             + '. Available tools: ' + (toolSnapshot.names.join(', ') || '(none)');
-          const result = await runCall(textCall.tool, textCall.input, error, renewal);
+          const result = await runCall(textCall.tool, textCall.input, error, control);
 
           // The tool finished after a SESSION SWITCH: its result (and any
           // side effects it reports) belongs to the old session — never show
@@ -1469,7 +1487,8 @@ class AgentSession {
             return;
           }
 
-          const reminder = renewal ? null : toolBudget.recordBusinessCall(result.success);
+          const reminder = control ? null : toolBudget.recordBusinessCall(result.success);
+          const exitCode = exitCodeFields(result);
           emit({
             type: 'tool_result',
             tool: textCall.tool,
@@ -1477,6 +1496,7 @@ class AgentSession {
             success: result.success,
             output: reminder ? result.output + '\n' + reminder : result.output,
             operation: result.operation || undefined,
+            ...exitCode,
           });
 
           // Feed the result back to the model, explicitly marked as untrusted
@@ -1499,7 +1519,7 @@ class AgentSession {
           });
           await this._persist('onNormalizedMessage', {
             role: 'user', kind: 'tool_result', text: feedback,
-            toolName: textCall.tool, toolResult: result.output, success: result.success,
+            toolName: textCall.tool, toolResult: result.output, success: result.success, ...exitCode,
           });
 
           // CURRENT-SESSION cancel: the tool already ran to completion, so
@@ -1534,10 +1554,12 @@ class AgentSession {
         // Native calls execute sequentially in provider order. Skipped
         // calls still receive a matching result to preserve provider replay.
         const saveNativeResult = async (call, result, reminder) => {
+          const exitCode = exitCodeFields(result);
           emit({
             type: 'tool_result', tool: call.name, backend: result.backend || 'harness',
             success: result.success, output: reminder ? result.output + '\n' + reminder : result.output,
             operation: result.operation || undefined,
+            ...exitCode,
           });
           const resultPath = outputPathFor(result.output, call.id, call.name);
           const entry = {
@@ -1554,7 +1576,7 @@ class AgentSession {
           });
           await this._persist('onNormalizedMessage', {
             role: 'tool_result', kind: 'tool_result', toolCallId: call.id,
-            toolName: call.name, toolResult: result.output, success: result.success,
+            toolName: call.name, toolResult: result.output, success: result.success, ...exitCode,
           });
           return frame;
         };
@@ -1589,7 +1611,7 @@ class AgentSession {
 
         // Retain all-or-none admission for a business-only batch. A mixed
         // batch can increase its budget during execution, in provider order.
-        if (nativeCalls.length > toolBudget.remaining && !nativeCalls.some((call) => call.renewal)) {
+        if (nativeCalls.length > toolBudget.remaining && !nativeCalls.some((call) => call.control)) {
           await finishOrDiscard(0, 'not executed: insufficient tool budget for the batch',
             () => budgetExhausted('本批 ' + nativeCalls.length + ' 个工具调用未执行。'));
           return;
@@ -1606,23 +1628,23 @@ class AgentSession {
             await finishOrDiscard(i, 'not executed: task cancelled before this call', cancelledEnd);
             return;
           }
-          if (toolBudget.remaining === 0 && !call.renewal) {
+          if (toolBudget.remaining === 0 && !call.control) {
             await finishOrDiscard(i, 'not executed: tool budget exhausted', budgetExhausted);
             return;
           }
 
           emit({
             type: 'tool_call', tool: call.name, toolCallId: call.id,
-            input: call.renewal?.valid === false ? '' : call.inputString || '',
+            input: call.control?.valid === false ? '' : call.inputString || '',
           });
-          const result = await runCall(call.name, call.inputString, call.error, call.renewal);
+          const result = await runCall(call.name, call.inputString, call.error, call.control);
           if (sessionChanged()) {
             noteDiscarded();
             end('session_changed');
             return;
           }
 
-          const reminder = call.renewal ? null : toolBudget.recordBusinessCall(result.success);
+          const reminder = call.control ? null : toolBudget.recordBusinessCall(result.success);
           lastFrame = await saveNativeResult(call, result, reminder);
           if (controller.signal.aborted) {
             await finishOrDiscard(i + 1, 'not executed: task cancelled before this call', cancelledEnd);

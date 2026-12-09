@@ -174,7 +174,7 @@ async function main() {
         && h.events[0].images === 1
         && h.events.filter((e) => e.type === 'task_end').length === 1);
     check('A1e tool availability is independent of image capability (tools still advertised)',
-      Array.isArray(h.modelCalls[0].tools) && h.modelCalls[0].tools.length === 2);
+      h.modelCalls[0].tools.map(({ name }) => name).join(',') === 'bash,cloud_bash,renew_tool_budget');
   }
 
   // ---------- CASE B: known unsupported ----------
@@ -195,7 +195,7 @@ async function main() {
       h.events.some((e) => e.type === 'task_end' && e.reason === 'completed')
         && h.events.some((e) => e.type === 'assistant_text'));
     check('B1c tools remain advertised for text-only models',
-      Array.isArray(h.modelCalls[0].tools) && h.modelCalls[0].tools.length === 2);
+      h.modelCalls[0].tools.map(({ name }) => name).join(',') === 'bash,cloud_bash,renew_tool_budget');
   }
 
   // ---------- CASE C: unknown → Yes via the REAL ApprovalController ----------

@@ -4,9 +4,14 @@ const ERROR_WINDOW = 10;
 const PAUSE_ERRORS = 20;
 const MAX_CONSECUTIVE_RENEWAL_DENIALS = 3;
 
+export const RENEWAL_TOOL = Object.freeze({
+  name: 'renew_tool_budget',
+  description: 'Request 64 additional business tool calls for this run when the task is unfinished.',
+  inputSchema: Object.freeze({ type: 'object', properties: Object.freeze({}), additionalProperties: false }),
+});
 const RENEWAL_COMMAND = "mcp call harness renew_tool_budget '{}'";
-export const RENEWAL_PROMPT = 'When the task needs more tool calls, use bash with the standalone command `'
-  + RENEWAL_COMMAND + '`. This built-in MCP tool adds 64 business tool calls when approved. '
+export const RENEWAL_PROMPT = 'Call `renew_tool_budget` with an empty object to request more business tool calls. '
+  + 'In text fallback, use a single JSON fenced block containing {"tool":"renew_tool_budget","input":{}}. '
   + 'If renewal is denied, change approach or report the blocker.';
 
 export function describeArgumentShape(input) {
@@ -17,10 +22,25 @@ export function describeArgumentShape(input) {
   return Object.keys(input).map((key) => JSON.stringify(key) + ' (' + valueType(input[key]) + ')').join(', ') || '(none)';
 }
 
-// Recognize the reserved route before handing shell input to the ToolPort.
-// The control accepts a standalone command with a single JSON object.
-export function renewalRequest(name, input) {
+export function renewalRequest(args, invalid = false) {
+  return {
+    kind: 'renewal',
+    valid: !invalid && !!args && typeof args === 'object' && !Array.isArray(args) && Object.keys(args).length === 0,
+    received: describeArgumentShape(args),
+  };
+}
+
+// Standalone MCP compatibility commands. Remote server discovery is
+// composed with the host entry, while host tools never reach the ToolPort.
+export function hostMcpRequest(name, input) {
   if (name !== 'bash' || typeof input !== 'string') return null;
+  if (/^[ \t]*mcp[ \t]+servers\s*$/.test(input)) return { kind: 'servers' };
+  if (/^[ \t]*mcp[ \t]+tools[ \t]+harness\s*$/.test(input)) {
+    return { kind: 'discovery', output: RENEWAL_TOOL.name + '  ' + RENEWAL_TOOL.description };
+  }
+  if (/^[ \t]*mcp[ \t]+describe[ \t]+harness[ \t]+renew_tool_budget\s*$/.test(input)) {
+    return { kind: 'discovery', output: JSON.stringify(RENEWAL_TOOL, null, 2) };
+  }
   const match = /^[ \t]*mcp[ \t]+call[ \t]+harness[ \t]+renew_tool_budget(?=$|[^\w-])([\s\S]*)$/.exec(input);
   if (!match) return null;
   const tail = match[1];
@@ -30,10 +50,7 @@ export function renewalRequest(name, input) {
   if (/^[ \t]/.test(tail)) {
     try { args = JSON.parse(quoted ? quoted[2] : raw); } catch { /* report shape only */ }
   }
-  return {
-    valid: !!args && typeof args === 'object' && !Array.isArray(args) && Object.keys(args).length === 0,
-    received: describeArgumentShape(args),
-  };
+  return renewalRequest(args);
 }
 
 export class ToolBudget {
@@ -84,8 +101,7 @@ export class ToolBudget {
       return '[Harness Notice] Consecutive tool errors: 10/20. Change approach now. The run will force-pause at 20 consecutive errors.';
     }
     if (atBudgetThreshold && !this.renewalLimitReached) {
-      return '[Harness Notice] Remaining tool calls: 10. If the task is unfinished, call the built-in MCP tool `'
-        + RENEWAL_COMMAND + '` to add 64 tool calls.';
+      return '[Harness Notice] Remaining tool calls: 10. If the task is unfinished, call the built-in MCP tool `renew_tool_budget` to add 64 tool calls.';
     }
     return null;
   }
@@ -96,7 +112,7 @@ export class ToolBudget {
     if (!valid) {
       reason = 'invalid_arguments';
       output = 'invalid tool arguments for renew_tool_budget: expected {}. Received top-level keys and types: '
-        + received + '. Use `' + RENEWAL_COMMAND + '`.';
+        + received + '. Call `renew_tool_budget` with {}, or use `' + RENEWAL_COMMAND + '` through bash.';
     } else if (this.renewalLimitReached) {
       reason = 'renewal_limit_reached';
       output = 'Budget renewal denied: the user-configured limit of ' + this.maxRenewals + ' renewals has been reached.';
