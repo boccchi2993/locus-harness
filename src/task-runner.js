@@ -108,7 +108,8 @@
 //
 //  Outcome reasons (single terminal truth):
 //    completed | cancelled | session_changed | error |
-//    persistence_error | interrupted | rejected
+//    persistence_error | budget_exhausted | consecutive_errors_paused |
+//    iteration_limit (legacy) | interrupted | rejected
 //
 //  Classification (one table for THROWN and STRUCTURED failures —
 //  the Product reports failures via { status: 'failed', error } and
@@ -169,6 +170,7 @@ const SESSION_CHANGED_MESSAGE = '会话已切换，丢弃本次任务的后续�
 export const TASK_OUTCOME_REASONS = Object.freeze([
   'completed', 'cancelled', 'session_changed', 'error',
   'persistence_error', 'iteration_limit', 'interrupted', 'rejected',
+  'budget_exhausted', 'consecutive_errors_paused',
 ]);
 
 export function isPersistenceFailure(error) {

@@ -94,6 +94,51 @@ test('DeepSeek Chat streams reasoning and interleaved calls and reconstructs rep
   assert.deepEqual(seen.filter(({ type }) => type === 'reasoning_delta').map(({ delta }) => delta), ['First', ' second']);
 });
 
+test('Chat deduplicates repeated tool metadata and preserves split or cumulative fields', async () => {
+  const wire = event(chunk({ tool_calls: [
+    { index: 0, id: 'call_1', function: { name: 'bash', arguments: '{"input":' } },
+    { index: 1, id: 'call_', function: { name: 'cloud_' } },
+  ] })) + event(chunk({ tool_calls: [
+    { index: 0, id: 'call_1', function: { name: 'bash' } },
+    { index: 1, id: '2', function: { name: 'bash', arguments: '{"input":' } },
+  ] })) + event(chunk({ tool_calls: [
+    { index: 1, id: 'call_2_full', function: { name: 'cloud_bash', arguments: '"review"}' } },
+    { index: 0, id: 'call_1', function: { name: 'bash', arguments: '"list"}' } },
+  ] }, 'tool_calls')) + done;
+  const { client } = fixture({ response: sse(wire) });
+  const events = [];
+  const reply = await client.call(body, { onDelta: (delta) => events.push(delta) });
+  assert.deepEqual(reply.toolCalls, [
+    { id: 'call_1', name: 'bash', input: { input: 'list' }, argumentsError: null },
+    { id: 'call_2_full', name: 'cloud_bash', input: { input: 'review' }, argumentsError: null },
+  ]);
+  assert.deepEqual(reply.rawMessage.tool_calls.map(({ id, function: fn }) => [id, fn.name]), [
+    ['call_1', 'bash'], ['call_2_full', 'cloud_bash'],
+  ]);
+  assert.deepEqual(events.filter(({ type, index }) => type === 'tool_call_delta' && index === 0).map(({ delta }) => delta),
+    ['{"input":', '"list"}']);
+});
+
+test('EOF flush handles completion frames without a final blank line in each streaming dialect', async () => {
+  const chat = event(chunk({ content: 'OK' }, 'stop'));
+  for (const ending of ['data: [DONE]\n', 'data: [DONE]\r', 'data: [DONE]']) {
+    const { client } = fixture({ response: pieces(encoder.encode(chat + ending)) });
+    assert.equal((await client.call(body, { onDelta() {} })).content, 'OK');
+  }
+  const anthropic = event({ type: 'message_start', message: { role: 'assistant' } })
+    + event({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: 'OK' } })
+    + event({ type: 'content_block_stop', index: 0 })
+    + event({ type: 'message_delta', delta: { stop_reason: 'end_turn' } })
+    + event({ type: 'message_stop' }).slice(0, -1);
+  const responses = event({ type: 'response.completed', response: { status: 'completed', output: [
+    { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'OK' }] },
+  ] } }).slice(0, -1);
+  for (const [dialect, wire] of [['anthropic', anthropic], ['openai-responses', responses]]) {
+    const { client } = fixture({ dialect, response: pieces(encoder.encode(wire), 7) });
+    assert.equal((await client.call(body, { onDelta() {} })).content, 'OK');
+  }
+});
+
 test('Anthropic Messages merges cumulative usage and replays thinking signatures and tool blocks', async () => {
   const frames = [
     ['message_start', { message: { id: 'msg', model: 'model', role: 'assistant', content: [], usage: { input_tokens: 12, output_tokens: 1 } } }],
@@ -209,6 +254,55 @@ test('abort during an open stream releases the reader even if cancel rejects', a
   assert.equal(requests[0].signal.aborted, true);
   assert.equal(requests.length, 1);
   assert.deepEqual(reasons.map(({ type }) => type), ['text_delta', 'abort']);
+});
+
+test('SSE resets the idle deadline on transport chunks, including comments, beyond the original total deadline', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { response, controller } = openStream(event(chunk({ content: 'first' })));
+  const { client, requests } = fixture({ response });
+  const events = [];
+  const pending = client.call(body, { timeoutMs: 100, onDelta: (event) => events.push(event.type) });
+  await new Promise(setImmediate);
+  assert.deepEqual(events, ['text_delta']);
+  t.mock.timers.tick(90);
+  controller.enqueue(encoder.encode(': heartbeat\n\n'));
+  await new Promise(setImmediate);
+  t.mock.timers.tick(90);
+  controller.enqueue(encoder.encode(event(chunk({ content: ' second' }, 'stop'))));
+  await new Promise(setImmediate);
+  t.mock.timers.tick(90);
+  controller.enqueue(encoder.encode(done));
+  assert.equal((await pending).content, 'first second');
+  assert.deepEqual(events, ['text_delta', 'text_delta', 'finish']);
+  assert.equal(requests.length, 1);
+});
+
+test('streaming timeouts distinguish connection, first byte, and idle phases without retry', async (t) => {
+  for (const [phase, first] of [
+    ['waiting for response headers', undefined], ['waiting for first SSE byte', null],
+    ['SSE stream idle', event(chunk({ content: 'partial' }))],
+  ]) {
+    await t.test(phase, async (t) => {
+      t.mock.timers.enable({ apis: ['setTimeout'] });
+      let cancelled = false;
+      const source = openStream(first, () => { cancelled = true; });
+      let sendHeaders;
+      const response = new Promise((resolve) => { sendHeaders = resolve; });
+      const { client, requests } = fixture({ response: () => response });
+      const events = [];
+      const pending = client.call(body, { timeoutMs: 100, onDelta: (event) => events.push(event.type) });
+      t.mock.timers.tick(80);
+      if (first !== undefined) sendHeaders(source.response);
+      await new Promise(setImmediate);
+      t.mock.timers.tick(first ? 100 : 20);
+      await assert.rejects(pending, { name: 'TimeoutError', timeout: true, message: new RegExp(phase) });
+      assert.equal(requests.length, 1);
+      assert.equal(requests[0].signal.aborted, true);
+      assert.equal(source.stream.locked, false);
+      assert.equal(cancelled, first !== undefined);
+      assert.equal(events.at(-1), 'error');
+    });
+  }
 });
 
 test('abort interrupts a pending reader read, and a rejecting terminal callback preserves the abort', async () => {

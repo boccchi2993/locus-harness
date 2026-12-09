@@ -241,7 +241,23 @@ function createSseDecoder() {
   let event = '';
   let data = [];
   let skipLF = false;
-  return function* decode(chunk) {
+  function takeFrame() {
+    const frame = data.length ? { event, data: data.join('\n') } : null;
+    event = '';
+    data = [];
+    return frame;
+  }
+
+  function readField() {
+    const colon = line.indexOf(':');
+    const field = colon < 0 ? line : line.slice(0, colon);
+    const value = colon < 0 ? '' : line.slice(colon + 1).replace(/^ /, '');
+    if (field === 'event') event = value;
+    if (field === 'data') data.push(value);
+    line = '';
+  }
+
+  function* push(chunk) {
     let offset = skipLF && chunk.startsWith('\n') ? 1 : 0;
     if (!chunk) return;
     skipLF = chunk.endsWith('\r');
@@ -250,21 +266,22 @@ function createSseDecoder() {
       line += chunk.slice(offset, delimiter.index);
       offset = delimiter.index + delimiter[0].length;
       if (!line) {
-        const frame = data.length ? { event, data: data.join('\n') } : null;
-        event = '';
-        data = [];
+        const frame = takeFrame();
         if (frame) yield frame;
       } else {
-        const colon = line.indexOf(':');
-        const field = colon < 0 ? line : line.slice(0, colon);
-        const value = colon < 0 ? '' : line.slice(colon + 1).replace(/^ /, '');
-        if (field === 'event') event = value;
-        if (field === 'data') data.push(value);
+        readField();
       }
-      line = '';
     }
     line += chunk.slice(offset);
-  };
+  }
+
+  function* flush() {
+    if (line) readField();
+    const frame = takeFrame();
+    if (frame) yield frame;
+  }
+
+  return { push, flush };
 }
 
 function streamError(error) {
@@ -272,11 +289,15 @@ function streamError(error) {
 }
 
 function createModelStream(adapter) {
-  const decode = createSseDecoder();
+  const decoder = createSseDecoder();
   const protocol = adapter.createStream();
+  function* frames(chunk, done) {
+    yield* decoder.push(chunk);
+    if (done) yield* decoder.flush();
+  }
   return {
-    *push(chunk) {
-      for (const frame of decode(chunk)) {
+    *push(chunk, done = false) {
+      for (const frame of frames(chunk, done)) {
         if (frame.data.trim() === '[DONE]' && frame.event !== 'error') {
           if (adapter === OpenAIAdapter) return true;
           throw makeParseError('unexpected [DONE] before the provider completion event');
@@ -335,6 +356,12 @@ function orderedEntries(items) {
   return [...items.entries()].sort(([a], [b]) => a - b);
 }
 
+// Gateways send both deltas and repeated (or cumulative) metadata.
+function mergeToolMetadata(current, part) {
+  if (typeof part !== 'string' || !part || part === current) return current;
+  return part.startsWith(current) ? part : current + part;
+}
+
 function createChatStream() {
   let message = { role: 'assistant', content: null };
   const data = { choices: [{}] };
@@ -364,9 +391,12 @@ function createChatStream() {
         const previous = tools.get(index);
         const call = previous || { id: '', type: 'function', function: { name: '' } };
         const fn = part.function || {};
-        if (typeof part.id === 'string') call.id += part.id;
+        const id = mergeToolMetadata(call.id, part.id);
+        const name = mergeToolMetadata(call.function.name, fn.name);
+        const metadataChanged = id !== call.id || name !== call.function.name;
+        call.id = id;
         if (part.type) call.type = part.type;
-        if (typeof fn.name === 'string') call.function.name += fn.name;
+        call.function.name = name;
         if (!previous) {
           tools.set(index, call);
           emit(toolEvent('tool_call_start', index, { id: call.id, name: call.function.name }));
@@ -376,7 +406,7 @@ function createChatStream() {
         } else if (fn.arguments && typeof fn.arguments === 'object') {
           call.function.arguments = fn.arguments;
         }
-        if (fn.arguments || (previous && (part.id || fn.name))) {
+        if (fn.arguments || (previous && metadataChanged)) {
           emit(toolEvent('tool_call_delta', index, { id: call.id, name: call.function.name }, {
             delta: typeof fn.arguments === 'string' ? fn.arguments : '',
           }));
@@ -570,7 +600,8 @@ const OpenAIAdapter = {
   serializeRequest(input) {
     const messages = this.prepareHistory(input.messages || []).slice();
     if (input.system) messages.unshift({ role: 'system', content: input.system });
-    const body = { model: input.model, messages: messages, max_tokens: input.max_tokens || 2000 };
+    const body = { model: input.model, messages: messages };
+    if (input.max_tokens) body.max_tokens = input.max_tokens;
     // Provider-neutral tool definitions → OpenAI function tools. The
     // model decides whether a tool is needed (no forced tool_choice).
     if (Array.isArray(input.tools) && input.tools.length) {
@@ -743,7 +774,7 @@ const AnthropicAdapter = {
       model: input.model,
       system: input.system,
       messages: this.prepareHistory(input.messages || []),
-      max_tokens: input.max_tokens,
+      max_tokens: input.max_tokens ?? 16384,
     };
     // Provider-neutral tool definitions → Anthropic tools. No forced
     // tool_choice: the model decides whether a tool is needed.

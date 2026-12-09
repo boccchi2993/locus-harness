@@ -23,6 +23,7 @@ const SUITES = [
   // toolResultMaxChars + clamping diagnostics + context-window share +
   // wrap-up reminders + abort/truncation wording)
   'task-limits.test.mjs',
+  'tool-budget.test.mjs',
   // approval
   'approval.test.mjs',
   // C3 persistent approval grants (scope 'persistent' + the persistentGrants port)

@@ -34,7 +34,7 @@ export { CapabilityManager };
 
 // ---------- task lifecycle ----------
 export {
-  createTaskRunner, isPersistenceFailure,
+  createTaskRunner, isPersistenceFailure, TASK_OUTCOME_REASONS,
 } from './task-runner.js';
 
 // ---------- provider sessions + the REAL replay validators ----------
@@ -232,6 +232,7 @@ export function harnessCapabilities() {
   declaration.capabilities.capabilityComposition = true; // the composition core ships here
   declaration.capabilities.requestBudget = true;        // setRequestBudget / minimumRequestBytes / low-water trim + elision
   declaration.capabilities.contextWindowBudget = true;  // setContextWindow / usage-calibrated bytes-per-token / min(transport, context)
+  declaration.capabilities.toolBudgetRenewal = true;
   declaration.capabilities.capabilityPackages = true;   // registerPackage / unregisterPackage / wheel payload / skill upgrade rule
   declaration.capabilities.tokenCalibrationSnapshot = true; // tokenCalibration / restoreTokenCalibration
   declaration.capabilities.wheelOnlyPlugins = true;     // D10: no source-text plugin payloads, no PluginRuntimeProvider seam

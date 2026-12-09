@@ -25,14 +25,10 @@
 //  (docs/MODEL-PROTOCOL.md): history keeps provider-native replay
 //  state (rawMessage), events carry visible/runtime information.
 // ============================================================
+import { RENEWAL_PROMPT, ToolBudget, describeArgumentShape, renewalRequest } from './tool-budget.js';
 
-// Hard cap on TOTAL tool calls processed per task (native batches count
-// every call, not every model turn — a 5-call batch consumes 5). Complex
-// workspace exploration legitimately chains far more calls than the old
-// default covered (2026-10-31 owner decision): the default is 128 and the
-// cap is session configuration (AgentSession deps.maxToolCalls /
-// setMaxToolCalls, clamped to 8–1000 with a one-time diagnostics record).
-// It stays a PER-TASK bound on runaway loops.
+// Initial business tool calls per task, counting each call in a native
+// batch. Product can configure it via maxToolCalls / setMaxToolCalls.
 const MAX_TOOL_ITERATIONS = 128; // default of the maxToolCalls session setting
 const MAX_TOOL_CALLS_MIN = 8;
 const MAX_TOOL_CALLS_MAX = 1000;
@@ -47,13 +43,6 @@ const TOOL_RESULT_MAX_CHARS_MAX = 400000;
 // Context-window protection: ONE tool result occupies at most this
 // fraction of a KNOWN context window (chars; 2026-10-31 owner decision).
 const TOOL_RESULT_CONTEXT_WINDOW_RATIO = 0.2;
-// Budget nudge thresholds: when only this many tool calls remain in the
-// task (and, for small caps, also at the smaller threshold), ONE tool
-// result carries the wrap-up reminder so the model finishes honestly
-// instead of dying mid-edit at the cap.
-const TOOL_CALL_REMINDER_REMAINING = 10;
-const TOOL_CALL_REMINDER_SMALL_REMAINING = 3;
-const TOOL_CALL_REMINDER_SMALL_LIMIT = 20; // below this, also remind at the smaller threshold
 // Transport byte budget for one model request (UTF-8 bytes of the
 // serialized body: system prompt + every message incl. reasoning and
 // other provider-native fields + request structure). This is NOT a token
@@ -171,20 +160,10 @@ function toolOutputNote(path) {
   return 'full output: ' + path + ' — use head/tail/grep -n, or cp it to /tmp to use it from python';
 }
 
-// Tool-call budget reminder (2026-10-31 owner decision): ONE line,
-// appended to exactly ONE tool result per threshold — the model should
-// wrap up and tell the user what is done and what is not; the user
-// continues in the same conversation.
-function toolCallReminderText(remaining) {
-  return '[Locus: 本任务还剩 ' + remaining + ' 次工具调用。请尽快收尾，并向用户说明已完成和未完成的部分；'
-    + '用户发送“继续”即可在同一对话中接着做。]';
-}
-
 // A length-truncated reply (adapter stopReason: OpenAI finish_reason
 // 'length', Anthropic stop_reason 'max_tokens' — both surfaced as
 // envelope.truncated) usually cut the JSON of a tool call's arguments.
-// This replaces the generic invalid-arguments error ONLY for that case;
-// every other params error keeps its original text.
+// This adds recovery advice to the redacted invalid-arguments diagnostic.
 const TRUNCATED_TOOL_ARGS_ERROR = '工具调用参数不完整：本轮输出达到了输出上限（max_tokens），参数被截断。'
   + '请把大文件分多次写入（每次一个较小的文件或片段），或在设置中调高“单次回复输出上限”。';
 
@@ -232,7 +211,8 @@ function parseToolCall(raw) {
   try {
     const parsed = JSON.parse(block[1]);
     if (parsed && typeof parsed.tool === 'string') {
-      return { tool: parsed.tool, input: typeof parsed.input === 'string' ? parsed.input : String(parsed.input || '') };
+      if (typeof parsed.input === 'string') return { tool: parsed.tool, input: parsed.input };
+      return { tool: parsed.tool, input: '', error: invalidToolArguments(parsed.tool, parsed) };
     }
   } catch (e) {}
   return null;
@@ -454,6 +434,12 @@ function estimateImageWireBytes(size) {
 // coerced; they become a failed tool result so the model can correct
 // itself. A missing provider id gets a synthetic safe one.
 // toolNames is the CALLING TASK's snapshot list — never a module global.
+function invalidToolArguments(name, input) {
+  const example = name === 'bash' || name === 'cloud_bash' ? '<shell command string>' : '<string>';
+  return 'invalid tool arguments for ' + name + ': expected {"input": "' + example
+    + '"}. Received top-level keys and types: ' + describeArgumentShape(input) + '.';
+}
+
 function normalizeNativeCall(call, index, toolNames) {
   const names = Array.isArray(toolNames) ? toolNames : [];
   const c = call && typeof call === 'object' ? call : {};
@@ -463,17 +449,9 @@ function normalizeNativeCall(call, index, toolNames) {
     return { id: id, name: name || '(unnamed)', inputString: null,
       error: 'unknown tool: ' + (name || '(unnamed)') + '. Available tools: ' + (names.join(', ') || '(none)') };
   }
-  if (c.argumentsError) {
-    return { id: id, name: name, inputString: null, error: 'invalid tool arguments: ' + c.argumentsError };
-  }
   const input = c.input;
-  if (!input || typeof input !== 'object' || Array.isArray(input)) {
-    return { id: id, name: name, inputString: null,
-      error: 'invalid tool arguments: expected an object with a string "input" field' };
-  }
-  if (typeof input.input !== 'string') {
-    return { id: id, name: name, inputString: null,
-      error: 'invalid tool arguments: "input" must be a string' };
+  if (c.argumentsError || !input || typeof input !== 'object' || Array.isArray(input) || typeof input.input !== 'string') {
+    return { id: id, name: name, inputString: null, error: invalidToolArguments(name, input), invalidArguments: true };
   }
   return { id: id, name: name, inputString: input.input, error: null };
 }
@@ -667,6 +645,9 @@ class AgentSession {
     this.diagnostics = [];
     this.maxToolCalls = applySessionLimit(d.maxToolCalls, MAX_TOOL_ITERATIONS,
       MAX_TOOL_CALLS_MIN, MAX_TOOL_CALLS_MAX, 'maxToolCalls', this.diagnostics);
+    this.limitRenewals = false;
+    this.maxRenewals = 2;
+    this.setToolBudgetRenewals(d);
     this.toolResultMaxChars = applySessionLimit(d.toolResultMaxChars, TOOL_RESULT_MAX_CHARS,
       TOOL_RESULT_MAX_CHARS_MIN, TOOL_RESULT_MAX_CHARS_MAX, 'toolResultMaxChars', this.diagnostics);
     this._bytesPerTokenSamples = [];
@@ -711,6 +692,15 @@ class AgentSession {
   setMaxToolCalls(n) {
     this.maxToolCalls = applySessionLimit(n, MAX_TOOL_ITERATIONS,
       MAX_TOOL_CALLS_MIN, MAX_TOOL_CALLS_MAX, 'maxToolCalls', this.diagnostics);
+  }
+
+  setToolBudgetRenewals({ limitRenewals = this.limitRenewals, maxRenewals = this.maxRenewals } = {}) {
+    if (typeof limitRenewals !== 'boolean') throw new Error('AgentSession: limitRenewals must be a boolean');
+    if (!Number.isSafeInteger(maxRenewals) || maxRenewals <= 0) {
+      throw new Error('AgentSession: maxRenewals must be a positive integer');
+    }
+    this.limitRenewals = limitRenewals;
+    this.maxRenewals = maxRenewals;
   }
 
   setToolResultMaxChars(n) {
@@ -828,12 +818,17 @@ class AgentSession {
   // the history messages. Tool schemas travel in request.tools and count.
   _baseRequestBytes(promptInput) {
     const enc = new TextEncoder();
-    let n = REQUEST_OVERHEAD_BYTES + enc.encode(this.buildSystemPrompt(promptInput)).byteLength;
+    let n = REQUEST_OVERHEAD_BYTES + enc.encode(this._systemPrompt(promptInput)).byteLength;
     const tools = promptInput && Array.isArray(promptInput.tools) ? promptInput.tools : null;
     if (tools && tools.length) {
       n += enc.encode(JSON.stringify(tools)).byteLength + TOOL_WIRE_OVERHEAD_BYTES * tools.length;
     }
     return n;
+  }
+
+  _systemPrompt(promptInput) {
+    const prompt = this.buildSystemPrompt(promptInput);
+    return promptInput?.tools?.some((tool) => tool.name === 'bash') ? prompt + '\n\n' + RENEWAL_PROMPT : prompt;
   }
 
   // Wire bytes of ONE history entry (internal fields stripped; semantic
@@ -1104,7 +1099,7 @@ class AgentSession {
     // a fifth of the window — one giant tool result must not eat the
     // context the conversation itself needs. Placed before toolOutputPath
     // so the path threshold uses the SAME effective limit.
-    const maxToolCalls = this.maxToolCalls;
+    const toolBudget = new ToolBudget(this.maxToolCalls, this);
     const resultLimit = effectiveToolResultLimit(this.toolResultMaxChars, this.contextWindow);
     // The truncation marker must state the ACTUAL effective limit (the
     // configured cap, possibly tightened by the context-window share).
@@ -1181,37 +1176,57 @@ class AgentSession {
         : null;
       const promptInput = this._promptInput(toolSnapshot, workspace, taskEnvironment, descriptionText, environmentNotes);
       const tools = toolSnapshot.definitions;
-      // Total tool calls processed this task. A native batch counts every
-      // call (not every model turn): 128 turns × 10 calls must never
-      // become 1280 executions.
-      let toolCallsUsed = 0;
-      // Budget nudges: at most ONE reminder per threshold per task,
-      // appended to the result of the call that made the remaining count
-      // hit it (default cap → at 10 remaining; small caps also at 3).
-      let remindedAt10 = false;
-      let remindedAt3 = false;
-      const toolBudgetReminder = () => {
-        const remaining = maxToolCalls - toolCallsUsed;
-        if (remaining === TOOL_CALL_REMINDER_REMAINING && !remindedAt10) {
-          remindedAt10 = true;
-          return toolCallReminderText(remaining);
+      const failedTool = (output) => ({ success: false, output, backend: 'harness' });
+      const runCall = async (name, input, error, renewal) => {
+        if (error) return failedTool(error);
+        if (renewal) {
+          const { approved, reason, addedToolCalls, output } = toolBudget.renew(renewal);
+          emit({
+            type: 'tool_budget_renewal', approved, reason, addedToolCalls,
+            remaining: toolBudget.remaining, renewalsUsed: toolBudget.renewalsUsed,
+            consecutiveErrors: toolBudget.consecutiveErrors,
+          });
+          return { success: approved, output, backend: 'harness' };
         }
-        if (maxToolCalls < TOOL_CALL_REMINDER_SMALL_LIMIT
-          && remaining === TOOL_CALL_REMINDER_SMALL_REMAINING && !remindedAt3) {
-          remindedAt3 = true;
-          return toolCallReminderText(remaining);
+        try {
+          const result = await this.toolPort.execute({
+            name, input, context: { filesystem: workspace, signal: controller.signal },
+          });
+          if (!result || typeof result !== 'object') return failedTool('Tool returned no result: ' + name);
+          const shell = name === 'bash' || name === 'cloud_bash';
+          const failedExitCode = shell && result.exitCode != null && result.exitCode !== 0;
+          const failedStatus = result.isError === true || result.ok === false
+            || ['error', 'failed', 'failure'].includes(result.status);
+          const reportedSuccess = result.success ?? (result.ok === true || result.isError === false
+            || (shell && result.exitCode === 0) || ['ok', 'success'].includes(result.status));
+          return { ...result, success: !!reportedSuccess && !failedExitCode && !failedStatus };
+        } catch (e) {
+          if (isAgentPersistenceFailure(e)) throw e;
+          return failedTool('Tool execution failed: ' + name + '. ' + (e?.message || String(e)));
         }
-        return null;
       };
 
-      const iterationLimitEnd = (note) => {
+      const pause = (reason, message) => {
         emit({
-          type: 'warning',
-          code: 'iteration_limit',
-          message: '已达到本任务的工具调用上限（' + maxToolCalls + ' 次），任务已暂停。'
-            + '发送“继续”可以在同一对话里接着做；也可以在设置中调高上限。' + (note || ''),
+          type: 'warning', code: reason, message,
+          remaining: toolBudget.remaining, consecutiveErrors: toolBudget.consecutiveErrors,
         });
-        end('iteration_limit');
+        end(reason);
+      };
+      const budgetExhausted = (note = '') => {
+        pause('budget_exhausted', '已达到本任务的工具调用上限（' + toolBudget.total
+          + ' 次），任务已暂停。发送“继续”可以在同一对话里接着做；也可以在设置中调高上限。' + note);
+      };
+      const errorPause = () => {
+        pause('consecutive_errors_paused', '已连续 ' + toolBudget.consecutiveErrors
+          + ' 次工具调用失败，任务已暂停。确认新的处理方式后，可以发送“继续”接着做。');
+      };
+      const repeatedRenewalEnd = () => {
+        emit({
+          type: 'error', code: 'tool_budget_renewal_repeated',
+          message: '连续续期申请被驳回，且期间没有业务工具调用，任务已停止。',
+        });
+        end('error');
       };
 
       if (contextWindow != null && contextWindow <= maxTokens) {
@@ -1224,8 +1239,8 @@ class AgentSession {
       }
 
       for (;;) {
-        if (toolCallsUsed >= maxToolCalls) {
-          iterationLimitEnd('');
+        if (toolBudget.remaining === 0) {
+          budgetExhausted();
           return;
         }
         const budget = this._effectiveBudget(requestBudget, contextWindow, maxTokens);
@@ -1311,7 +1326,7 @@ class AgentSession {
         try {
           const request = {
             max_tokens: maxTokens,
-            system: this.buildSystemPrompt(promptInput),
+            system: this._systemPrompt(promptInput),
             messages: requestMessages,
           };
           // Model-visible tool definitions are THIS task's frozen
@@ -1390,8 +1405,11 @@ class AgentSession {
         // fallback SECOND. A reply carrying both executes the native calls
         // exactly once — the fenced block is never ALSO executed.
         const nativeCalls = Array.isArray(envelope.toolCalls) && envelope.toolCalls.length
-          ? envelope.toolCalls.map((c, i) => normalizeNativeCall(c, i, toolSnapshot.names))
-          : null;
+          ? envelope.toolCalls.map((c, i) => {
+            const call = normalizeNativeCall(c, i, toolSnapshot.names);
+            call.renewal = renewalRequest(call.name, call.inputString);
+            return call;
+          }) : null;
         // A length-truncated reply (adapter stopReason: OpenAI
         // finish_reason 'length' / Anthropic stop_reason 'max_tokens',
         // surfaced as envelope.truncated) usually cut the tool-call
@@ -1400,7 +1418,7 @@ class AgentSession {
         // original text (2026-10-31 owner decision).
         if (nativeCalls && envelope.truncated) {
           for (const c of nativeCalls) {
-            if (c.error && c.error.indexOf('invalid tool arguments:') === 0) c.error = TRUNCATED_TOOL_ARGS_ERROR;
+            if (c.invalidArguments) c.error += '\n' + TRUNCATED_TOOL_ARGS_ERROR;
           }
         }
         const textCall = nativeCalls ? null : parseToolCall(envelope.content);
@@ -1422,14 +1440,6 @@ class AgentSession {
           return;
         }
 
-        const batchSize = nativeCalls ? nativeCalls.length : 1;
-        // A batch that would exceed the remaining budget is NOT partially
-        // executed — stop before the batch, simple and predictable.
-        if (toolCallsUsed + batchSize > maxToolCalls) {
-          iterationLimitEnd('本批 ' + batchSize + ' 个工具调用未执行。');
-          return;
-        }
-
         // Visible text accompanying native tool calls is real content —
         // emit it, but it does NOT complete the task (only the absence of
         // any tool call does).
@@ -1443,23 +1453,12 @@ class AgentSession {
           // snapshot — an unknown tool is a failed result with ZERO
           // execution (the model can correct itself); it is never passed
           // to the port.
-          toolCallsUsed++;
-          emit({ type: 'tool_call', tool: textCall.tool, input: textCall.input });
-
-          let result;
-          if (toolSnapshot.names.indexOf(textCall.tool) === -1) {
-            result = {
-              output: 'unknown tool: ' + textCall.tool + '. Available tools: ' + (toolSnapshot.names.join(', ') || '(none)'),
-              success: false,
-              backend: 'harness',
-            };
-          } else {
-            result = await this.toolPort.execute({
-              name: textCall.tool,
-              input: textCall.input,
-              context: { filesystem: workspace, signal: controller.signal },
-            });
-          }
+          const known = toolSnapshot.names.includes(textCall.tool);
+          const renewal = known ? renewalRequest(textCall.tool, textCall.input) : null;
+          emit({ type: 'tool_call', tool: textCall.tool, input: renewal?.valid === false ? '' : textCall.input });
+          const error = known ? textCall.error : 'unknown tool: ' + textCall.tool
+            + '. Available tools: ' + (toolSnapshot.names.join(', ') || '(none)');
+          const result = await runCall(textCall.tool, textCall.input, error, renewal);
 
           // The tool finished after a SESSION SWITCH: its result (and any
           // side effects it reports) belongs to the old session — never show
@@ -1470,10 +1469,7 @@ class AgentSession {
             return;
           }
 
-          // The wrap-up nudge rides on THIS result only (exactly once per
-          // threshold); both the emitted event and the model-visible
-          // feedback carry it.
-          const reminder = toolBudgetReminder();
+          const reminder = renewal ? null : toolBudget.recordBusinessCall(result.success);
           emit({
             type: 'tool_result',
             tool: textCall.tool,
@@ -1524,44 +1520,80 @@ class AgentSession {
             return;
           }
           await this._persist('onCheckpoint', { frame: feedbackFrame, reason: 'tool_result' });
+          if (toolBudget.forcePause) {
+            errorPause();
+            return;
+          }
+          if (toolBudget.repeatedRenewalDenial) {
+            repeatedRenewalEnd();
+            return;
+          }
           continue;
         }
 
-        // ---- native batch: sequential, in provider order ----
-        // Cancellation mid-batch: calls not yet started are NEVER started.
-        // They still get an honest "not executed" result so every provider
-        // tool-call id in history keeps a matching result (protocol-valid
-        // replay) — cancel is not a rollback and not a silent drop.
-        const markSkipped = async (from) => {
-          for (let j = from; j < nativeCalls.length; j++) {
-            const r = nativeCalls[j];
-            const msg = r.error || 'not executed: task cancelled before this call';
-            emit({ type: 'tool_call', tool: r.name, input: r.inputString || '', toolCallId: r.id });
-            emit({ type: 'tool_result', tool: r.name, backend: 'harness', success: false, output: msg });
-            this.history.push({
-              role: 'tool_result', toolCallId: r.id, toolName: r.name,
-              content: nativeResultContent(r.name, false, msg), success: false,
-            });
-            await this._persist('onProviderFrame', {
-              role: 'tool_result', kind: 'tool_result',
-              raw: this.history[this.history.length - 1], toolCallId: r.id, success: false,
-            });
-            await this._persist('onNormalizedMessage', {
-              role: 'tool_result', kind: 'tool_result', toolCallId: r.id,
-              toolName: r.name, toolResult: msg, success: false,
-            });
+        // Native calls execute sequentially in provider order. Skipped
+        // calls still receive a matching result to preserve provider replay.
+        const saveNativeResult = async (call, result, reminder) => {
+          emit({
+            type: 'tool_result', tool: call.name, backend: result.backend || 'harness',
+            success: result.success, output: reminder ? result.output + '\n' + reminder : result.output,
+            operation: result.operation || undefined,
+          });
+          const resultPath = outputPathFor(result.output, call.id, call.name);
+          const entry = {
+            role: 'tool_result', toolCallId: call.id, toolName: call.name,
+            content: nativeResultContent(call.name, result.success, result.output, truncationNote(resultPath), resultLimit)
+              + (reminder ? '\n' + reminder : ''),
+            success: result.success,
+          };
+          if (resultPath) entry._outputPath = resultPath;
+          this.history.push(entry);
+          const frame = await this._persist('onProviderFrame', {
+            role: 'tool_result', kind: 'tool_result', raw: entry, toolCallId: call.id,
+            toolName: call.name, success: result.success,
+          });
+          await this._persist('onNormalizedMessage', {
+            role: 'tool_result', kind: 'tool_result', toolCallId: call.id,
+            toolName: call.name, toolResult: result.output, success: result.success,
+          });
+          return frame;
+        };
+
+        let lastFrame = assistantFrame;
+        const finishNativeBatch = async (from, skippedMessage) => {
+          for (const call of nativeCalls.slice(from)) {
+            if (sessionChanged()) return false;
+            emit({ type: 'tool_call', tool: call.name, input: call.inputString || '', toolCallId: call.id });
+            lastFrame = await saveNativeResult(call, failedTool(skippedMessage));
           }
-          toolCallsUsed += nativeCalls.length - from;
+          if (sessionChanged()) return false;
+          await this._persist('onCheckpoint', { frame: lastFrame, reason: 'tool_results_complete' });
+          return !sessionChanged();
+        };
+        const finishOrDiscard = async (from, skippedMessage, finish) => {
+          if (await finishNativeBatch(from, skippedMessage)) finish();
+          else {
+            noteDiscarded();
+            end('session_changed');
+          }
         };
         const cancelledEnd = () => {
           emit({
             type: 'warning',
             code: 'task_cancelled_committed',
-            message: '任务已取消，停止后续模型调用。以上是取消前已完成的工具执行结果' +
-              '（含已写入/已删除/未持久化信息）；取消不会回滚已提交的更改。',
+            message: '任务已取消，停止后续模型调用。以上是取消前已完成的工具执行结果'
+              + '（含已写入/已删除/未持久化信息）；取消不会回滚已提交的更改。',
           });
           end('cancelled');
         };
+
+        // Retain all-or-none admission for a business-only batch. A mixed
+        // batch can increase its budget during execution, in provider order.
+        if (nativeCalls.length > toolBudget.remaining && !nativeCalls.some((call) => call.renewal)) {
+          await finishOrDiscard(0, 'not executed: insufficient tool budget for the batch',
+            () => budgetExhausted('本批 ' + nativeCalls.length + ' 个工具调用未执行。'));
+          return;
+        }
 
         for (let i = 0; i < nativeCalls.length; i++) {
           const call = nativeCalls[i];
@@ -1570,96 +1602,47 @@ class AgentSession {
             end('session_changed');
             return;
           }
-          // Validation failures (unknown tool / malformed arguments) are
-          // never executed — they become a failed tool result so the model
-          // can correct itself on the next turn.
-          if (call.error) {
-            toolCallsUsed++;
-            const reminder = toolBudgetReminder();
-            const errorOutput = reminder ? call.error + '\n' + reminder : call.error;
-            emit({ type: 'tool_call', tool: call.name, input: '', toolCallId: call.id });
-            emit({ type: 'tool_result', tool: call.name, backend: 'harness', success: false, output: errorOutput });
-            this.history.push({
-              role: 'tool_result', toolCallId: call.id, toolName: call.name,
-              content: nativeResultContent(call.name, false, errorOutput, null, resultLimit), success: false,
-            });
-            await this._persist('onProviderFrame', {
-              role: 'tool_result', kind: 'tool_result',
-              raw: this.history[this.history.length - 1], toolCallId: call.id, success: false,
-            });
-            await this._persist('onNormalizedMessage', {
-              role: 'tool_result', kind: 'tool_result', toolCallId: call.id,
-              toolName: call.name, toolResult: call.error, success: false,
-            });
-            continue;
-          }
           if (controller.signal.aborted) {
-            await markSkipped(i);
-            cancelledEnd();
+            await finishOrDiscard(i, 'not executed: task cancelled before this call', cancelledEnd);
+            return;
+          }
+          if (toolBudget.remaining === 0 && !call.renewal) {
+            await finishOrDiscard(i, 'not executed: tool budget exhausted', budgetExhausted);
             return;
           }
 
-          emit({ type: 'tool_call', tool: call.name, input: call.inputString, toolCallId: call.id });
-          const result = await this.toolPort.execute({
-            name: call.name,
-            input: call.inputString,
-            context: { filesystem: workspace, signal: controller.signal },
+          emit({
+            type: 'tool_call', tool: call.name, toolCallId: call.id,
+            input: call.renewal?.valid === false ? '' : call.inputString || '',
           });
-          toolCallsUsed++;
-
-          // The tool finished after a SESSION SWITCH: its result (and any
-          // side effects it reports) belongs to the old session — never show
-          // it or record it in the new one.
+          const result = await runCall(call.name, call.inputString, call.error, call.renewal);
           if (sessionChanged()) {
             noteDiscarded();
             end('session_changed');
             return;
           }
 
-          const backend = result.backend || 'harness';
-          // The wrap-up nudge rides on THIS result only (exactly once per
-          // threshold); the emitted event and the model-visible content both
-          // carry it, the persisted RAW toolResult stays raw.
-          const reminder = toolBudgetReminder();
-          emit({
-            type: 'tool_result',
-            tool: call.name,
-            backend: backend,
-            success: result.success,
-            output: reminder ? result.output + '\n' + reminder : result.output,
-            operation: result.operation || undefined,
-          });
-          const resultPath = outputPathFor(result.output, call.id, call.name);
-          const resultEntry = {
-            role: 'tool_result', toolCallId: call.id, toolName: call.name,
-            content: nativeResultContent(call.name, result.success, result.output, truncationNote(resultPath), resultLimit)
-              + (reminder ? '\n' + reminder : ''),
-            success: !!result.success,
-          };
-          if (resultPath) resultEntry._outputPath = resultPath;
-          this.history.push(resultEntry);
-          const resultFrame = await this._persist('onProviderFrame', {
-            role: 'tool_result', kind: 'tool_result',
-            raw: this.history[this.history.length - 1], toolCallId: call.id,
-            toolName: call.name, success: !!result.success,
-          });
-          await this._persist('onNormalizedMessage', {
-            role: 'tool_result', kind: 'tool_result', toolCallId: call.id,
-            toolName: call.name, toolResult: result.output, success: !!result.success,
-          });
-          call._lastFrame = resultFrame;
-
+          const reminder = call.renewal ? null : toolBudget.recordBusinessCall(result.success);
+          lastFrame = await saveNativeResult(call, result, reminder);
           if (controller.signal.aborted) {
-            await markSkipped(i + 1);
-            cancelledEnd();
+            await finishOrDiscard(i + 1, 'not executed: task cancelled before this call', cancelledEnd);
+            return;
+          }
+          if (toolBudget.forcePause) {
+            await finishOrDiscard(i + 1, 'not executed: task paused after consecutive tool errors', errorPause);
+            return;
+          }
+          if (toolBudget.repeatedRenewalDenial) {
+            await finishOrDiscard(i + 1, 'not executed: repeated budget renewal denials', repeatedRenewalEnd);
             return;
           }
         }
-        // Only a complete native batch is a protocol-valid continuation
-        // boundary. A crash between the assistant tool call and this point
-        // therefore leaves the raw archive intact but the old checkpoint.
-        const lastCall = nativeCalls[nativeCalls.length - 1];
-        await this._persist('onCheckpoint', { frame: lastCall && lastCall._lastFrame || assistantFrame, reason: 'tool_results_complete' });
+        // Advance the checkpoint only after a complete, replayable batch.
+        if (!await finishNativeBatch(nativeCalls.length)) {
+          noteDiscarded();
+          end('session_changed');
+          return;
+        }
       }
     } catch (e) {
       if (isAgentPersistenceFailure(e)) {

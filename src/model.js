@@ -42,7 +42,7 @@ import { createModelStream, getProviderAdapter } from './model-adapters.js';
 //    TimeoutError         — client deadline hit (never blindly re-requested)
 //    AbortError           — caller cancelled
 // ============================================================
-// Model inference deadline: covers request start → headers → full body.
+// Model inference deadline: JSON request lifetime, or SSE startup and idle.
 // Deliberately longer than ordinary download deadlines — reasoning models
 // can legitimately think for over a minute.
 const MODEL_TIMEOUT_MS = 180000;
@@ -210,7 +210,7 @@ async function finishModelStream(envelope, onDelta, signal) {
   return envelope;
 }
 
-async function readModelStream(res, adapter, onDelta, signal) {
+async function readModelStream(res, adapter, onDelta, signal, onChunk) {
   if (!res.body?.getReader) throw makeParseError('model SSE response has no readable body');
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
@@ -226,11 +226,12 @@ async function readModelStream(res, adapter, onDelta, signal) {
       if (signal.aborted) throw makeModelCancelledError();
       const { done, value } = await raceSignal(reader.read(), signal);
       eof = done;
+      if (value?.byteLength) onChunk();
       received += value?.byteLength || 0;
       if (received > MODEL_MAX_RESPONSE_BYTES) {
         throw makeParseError('response too large (>' + MODEL_MAX_RESPONSE_BYTES + ' bytes)');
       }
-      const events = stream.push(decoder.decode(value, { stream: !done }));
+      const events = stream.push(decoder.decode(value, { stream: !done }), done);
       let next = events.next();
       while (!next.done) {
         await emitStreamEvent(onDelta, next.value, signal);
@@ -260,7 +261,8 @@ function reportStreamFailure(onDelta, error) {
   } catch (e) { /* preserve the request failure */ }
 }
 
-// One POST with full-lifecycle deadline (headers AND body), optional
+// One POST with a full-lifecycle deadline for JSON and a first-byte then
+// idle deadline for SSE, optional
 // external cancellation, and a response size cap. `ctx` is the PER-CALL
 // request context captured at call() entry (review round F2):
 // { config, transport, relayAllowed } — the transport and the relay
@@ -275,7 +277,12 @@ async function fetchModelPost(ctx, fetchUrl, headers, body, adapter, opts) {
 
   const controller = new AbortController();
   let timedOut = false;
-  const timer = setTimeout(() => { timedOut = true; controller.abort(); }, timeoutMs);
+  let timer;
+  const resetDeadline = () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => { timedOut = true; controller.abort(); }, timeoutMs);
+  };
+  resetDeadline();
   const onExternalAbort = () => controller.abort();
   if (external) external.addEventListener('abort', onExternalAbort, { once: true });
 
@@ -305,17 +312,26 @@ async function fetchModelPost(ctx, fetchUrl, headers, body, adapter, opts) {
     }
 
     let text;
+    let streaming = false;
+    let receivedChunk = false;
     try {
       const mime = (headerValue(res, 'content-type') || '').split(';')[0].trim().toLowerCase();
       if (o.onDelta && res.ok && mime === 'text/event-stream') {
-        return await readModelStream(res, adapter, o.onDelta, controller.signal);
+        streaming = true;
+        return await readModelStream(res, adapter, o.onDelta, controller.signal, () => {
+          receivedChunk = true;
+          resetDeadline();
+        });
       }
       text = await readTextCapped(res, MODEL_MAX_RESPONSE_BYTES, controller.signal);
     } catch (e) {
       // Classify by failure PHASE: headers already arrived, so a failure
       // here is a body-read failure — never a CORS/transport candidate.
       if (external && external.aborted) throw makeModelCancelledError();
-      if (timedOut) throw makeTimeoutError('model request timed out after ' + timeoutMs + 'ms (response body incomplete)');
+      if (timedOut) {
+        const phase = streaming ? (receivedChunk ? 'SSE stream idle' : 'waiting for first SSE byte') : 'response body incomplete';
+        throw makeTimeoutError('model request timed out after ' + timeoutMs + 'ms (' + phase + ')');
+      }
       if (e && e.noFallback) throw e; // size-cap ParseError etc.
       if (e && (e.cancelled || e.name === 'AbortError')) throw makeModelCancelledError();
       throw makeBodyReadError(res.status, e);
@@ -542,9 +558,8 @@ export function createModelClient(opts) {
   async function verify() {
     const body = {
       model: config.model || 'deepseek-flash',
-      // 128: reasoning models may spend tokens on internal thinking before
-      // emitting the visible text block; 8 was too small to ever see one.
-      max_tokens: 128,
+      // Reasoning models may spend tokens on thinking before emitting OK.
+      max_tokens: 1024,
       system: '只回复 OK。',
       messages: [{ role: 'user', content: 'OK' }],
     };

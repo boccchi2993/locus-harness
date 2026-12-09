@@ -68,12 +68,46 @@ table and the ownership decisions.
 License: Apache-2.0 (see [LICENSE](LICENSE)). Provenance: source commit, per-file blob
 SHAs and extraction mapping are recorded in [docs/PROVENANCE.md](docs/PROVENANCE.md).
 
+## Tool budgets and pauses
+
+`createAgentSession({ ..., maxToolCalls, limitRenewals, maxRenewals })` starts
+each run with 128 business tool calls by default. The existing `maxToolCalls`
+setting controls the starting budget. `limitRenewals` defaults to `false` and
+`maxRenewals` defaults to `2`. To update the renewal policy for subsequent runs,
+call `session.setToolBudgetRenewals({ limitRenewals?, maxRenewals? })` with a
+boolean and a positive integer, respectively.
+
+The system prompt advertises `mcp call harness renew_tool_budget '{}'` when the
+task's ToolPort advertises `bash`. The Harness handles this standalone command
+for both native and text-fallback `bash` calls. The tool accepts an empty JSON
+object and adds 64 business calls on approval. The last 10 business calls block
+renewal if all failed. The user's renewal limit takes precedence when enabled.
+Renewal attempts leave the business budget and error counters untouched except
+for the 64 calls added by an approval. After three consecutive denials without
+an intervening business call, the run ends with `error` and code
+`tool_budget_renewal_repeated`.
+
+| Event | Fields |
+| --- | --- |
+| `tool_budget_renewal` | `approved: boolean`, `reason: 'approved' \| 'renewal_limit_reached' \| 'consecutive_errors' \| 'invalid_arguments'`, `addedToolCalls: 64 \| 0`, `remaining: number`, `renewalsUsed: number`, `consecutiveErrors: number`. |
+| `warning` | For a budget or consecutive-error pause, `code: 'budget_exhausted' \| 'consecutive_errors_paused'`, `message: string`, `remaining: number`, `consecutiveErrors: number`. |
+| `task_end` | `reason: 'budget_exhausted' \| 'consecutive_errors_paused'` for these pauses. The same reason is returned by the TaskRunner handle's `ended` promise. |
+
+TaskRunner adds the usual `taskId` to these events. A user can continue by
+submitting a new run in the same conversation. Product can feature-detect the
+interface via `harnessCapabilities().capabilities.toolBudgetRenewal` and read
+the terminal reason vocabulary from `TASK_OUTCOME_REASONS`.
+
 ## Streaming model calls
 
 `createModelClient(...).call(body, { onDelta, signal, timeoutMs, stream })`
 returns the usual `Promise<ModelEnvelope>`. Pass `onDelta(event)` to request SSE.
 The client uses the JSON request path when the callback is omitted or `stream`
 is `false`. `callText` accepts the same options and returns the final text.
+`timeoutMs` defaults to 180 seconds. SSE uses it for the connection and first
+byte, then restarts the timer on each received chunk. JSON uses it for the
+entire request. When `max_tokens` is omitted, OpenAI Chat and Responses leave
+their output limits to the provider and Anthropic Messages sends 16384.
 
 Chat Completions (including DeepSeek) and Anthropic Messages use the existing
 dialect configuration. Set `config.dialect` to `'openai-responses'` for the

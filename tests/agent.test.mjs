@@ -354,9 +354,9 @@ async function run() {
     check('S14 iteration cap stops the loop at MAX_TOOL_ITERATIONS',
       MAX_TOOL_ITERATIONS === 128 && modelCalls === 128 && toolExecs === 128,
       'max=' + MAX_TOOL_ITERATIONS + ' model=' + modelCalls + ' tools=' + toolExecs);
-    check('S14b iteration_limit warning + task_end',
-      events.some((e) => e.type === 'warning' && e.code === 'iteration_limit')
-      && events.some((e) => e.type === 'task_end' && e.reason === 'iteration_limit'), evTypes(events));
+    check('S14b budget_exhausted warning + task_end',
+      events.some((e) => e.type === 'warning' && e.code === 'budget_exhausted')
+      && events.some((e) => e.type === 'task_end' && e.reason === 'budget_exhausted'), evTypes(events));
   }
 
   // ---------- S14c. more than 15 progressing tool calls must NOT hit the cap ----------
@@ -369,9 +369,9 @@ async function run() {
       },
     });
     await session.run('long but finite exploration', { workspace: WS_A });
-    check('S14c 20 tool calls complete normally (no premature iteration_limit)',
+    check('S14c 20 tool calls complete normally (no premature budget_exhausted)',
       modelCalls === 21 && events.some((e) => e.type === 'task_end' && e.reason === 'completed')
-      && !events.some((e) => e.code === 'iteration_limit'), 'model=' + modelCalls + ' ' + evTypes(events));
+      && !events.some((e) => e.code === 'budget_exhausted'), 'model=' + modelCalls + ' ' + evTypes(events));
   }
 
   // ---------- S15. truncated model output → warning events, still completed ----------
@@ -724,9 +724,9 @@ async function run() {
     await session.run('loop', { workspace: WS_A });
     check('N7 total executions bounded by the pinned cap 32 across batches (6×5=30, 7th batch refused)',
       execs === 30, 'execs=' + execs);
-    check('N7b iteration_limit warning + task_end, no partial batch',
-      events.some((e) => e.type === 'warning' && e.code === 'iteration_limit' && e.message.includes('未执行'))
-      && events.some((e) => e.type === 'task_end' && e.reason === 'iteration_limit'), evTypes(events));
+    check('N7b budget_exhausted warning + task_end, no partial batch',
+      events.some((e) => e.type === 'warning' && e.code === 'budget_exhausted' && e.message.includes('未执行'))
+      && events.some((e) => e.type === 'task_end' && e.reason === 'budget_exhausted'), evTypes(events));
   }
 
   // ---------- N8. cancel between batch items: A committed, B/C honestly not executed ----------
