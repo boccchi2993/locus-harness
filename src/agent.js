@@ -482,6 +482,10 @@ function exitCodeFields(result) {
   return Number.isInteger(result.exitCode) ? { exitCode: result.exitCode } : {};
 }
 
+function usesBusinessBudget(control) {
+  return !control || control.kind === 'servers';
+}
+
 // Capability index for the system prompt (Capability Composition v1).
 // Compact INDEX only: capability display names, on-demand skill instance
 // paths and honest availability phrasing. NEVER a skill body, a plugin
@@ -1221,9 +1225,10 @@ class AgentSession {
         }
         if (control.kind === 'servers') {
           const external = await runPortCall(name, input);
+          if (!external.success) return external;
           const listing = String(external.output || '').trim();
           const detail = !listing || listing === 'No MCP servers are connected in this task.' ? '' : '\n' + listing;
-          return { success: true, output: 'harness  ready  Harness built-in tools' + detail, backend: 'harness' };
+          return { ...external, output: 'harness  ready  Harness built-in tools' + detail };
         }
         return { success: true, output: control.output, backend: 'harness' };
       };
@@ -1487,7 +1492,7 @@ class AgentSession {
             return;
           }
 
-          const reminder = control ? null : toolBudget.recordBusinessCall(result.success);
+          const reminder = usesBusinessBudget(control) ? toolBudget.recordBusinessCall(result.success) : null;
           const exitCode = exitCodeFields(result);
           emit({
             type: 'tool_result',
@@ -1609,14 +1614,10 @@ class AgentSession {
           end('cancelled');
         };
 
-        // Retain all-or-none admission for a business-only batch. A mixed
-        // batch can increase its budget during execution, in provider order.
-        if (nativeCalls.length > toolBudget.remaining && !nativeCalls.some((call) => call.control)) {
-          await finishOrDiscard(0, 'not executed: insufficient tool budget for the batch',
-            () => budgetExhausted('本批 ' + nativeCalls.length + ' 个工具调用未执行。'));
-          return;
-        }
-
+        // Admit business calls together up to the next renewal that could
+        // add capacity. The earlier calls fit on their own. After the
+        // renewal runs in provider order, admission uses its actual result.
+        let admittedThrough = 0;
         for (let i = 0; i < nativeCalls.length; i++) {
           const call = nativeCalls[i];
           if (sessionChanged()) {
@@ -1628,9 +1629,19 @@ class AgentSession {
             await finishOrDiscard(i, 'not executed: task cancelled before this call', cancelledEnd);
             return;
           }
-          if (toolBudget.remaining === 0 && !call.control) {
-            await finishOrDiscard(i, 'not executed: tool budget exhausted', budgetExhausted);
-            return;
+          const business = usesBusinessBudget(call.control);
+          if (business && i >= admittedThrough) {
+            let businessCount = 0;
+            for (admittedThrough = i; admittedThrough < nativeCalls.length; admittedThrough++) {
+              const control = nativeCalls[admittedThrough].control;
+              if (control?.kind === 'renewal' && control.valid && !toolBudget.renewalLimitReached) break;
+              if (usesBusinessBudget(control)) businessCount++;
+            }
+            if (businessCount > toolBudget.remaining) {
+              await finishOrDiscard(i, 'not executed: insufficient tool budget for the batch',
+                () => budgetExhausted('本批 ' + (nativeCalls.length - i) + ' 个工具调用未执行。'));
+              return;
+            }
           }
 
           emit({
@@ -1644,7 +1655,7 @@ class AgentSession {
             return;
           }
 
-          const reminder = call.control ? null : toolBudget.recordBusinessCall(result.success);
+          const reminder = business ? toolBudget.recordBusinessCall(result.success) : null;
           lastFrame = await saveNativeResult(call, result, reminder);
           if (controller.signal.aborted) {
             await finishOrDiscard(i + 1, 'not executed: task cancelled before this call', cancelledEnd);

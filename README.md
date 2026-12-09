@@ -81,9 +81,16 @@ Every session advertises the Harness-owned `renew_tool_budget` native tool,
 including sessions with an empty ToolPort registry. Call it with `{}`. In
 text fallback, use one JSON fence containing `{"tool":"renew_tool_budget","input":{}}`.
 Hosts with `bash` also support the standalone `mcp call harness renew_tool_budget '{}'`
-command. `mcp servers` includes the `harness` entry alongside configured
-servers, `mcp tools harness` lists the tool, and `mcp describe harness renew_tool_budget`
-returns its schema. The Harness executes renewal in the host control plane.
+command. `mcp servers` uses the ToolPort and includes the `harness` entry on a
+successful listing. A failed listing preserves the ToolPort result and counts
+as a business failure. `mcp tools harness` and `mcp describe harness renew_tool_budget`
+are handled entirely in the host, as is renewal.
+
+Native batches admit their business calls together up to the next renewal
+that could increase capacity. Each group must fit the available budget before
+its first business call. The following group uses the actual renewal outcome.
+Read-only host discovery, malformed renewal calls, and calls blocked by the
+user-configured renewal cap leave the surrounding business calls in one group.
 
 Approval adds 64 business calls. The last 10 business calls block renewal if
 all failed. The user's renewal limit takes precedence when enabled.

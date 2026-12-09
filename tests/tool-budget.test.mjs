@@ -7,17 +7,19 @@ const renew = "mcp call harness renew_tool_budget '{}'";
 const mcpFailure = "mcp call records lookup '{}'";
 const repeat = (value, count) => Array(count).fill(value);
 
-function fixture(script, settings = {}) {
+function fixture(script, { serverResult, ...settings } = {}) {
   const events = [];
   const executions = [];
   const requests = [];
   const checkpoints = [];
+  const normalized = [];
   const session = createAgentSession({
     ...settings,
     emit: (event) => events.push(event),
     persistence: {
       onProviderFrame: (frame) => frame,
       onCheckpoint: (checkpoint) => checkpoints.push(checkpoint),
+      onNormalizedMessage: (row) => normalized.push(row),
     },
     modelClient: async (body) => {
       const turn = script[requests.length];
@@ -48,13 +50,13 @@ function fixture(script, settings = {}) {
         if (input === 'business-status') return { success: true, status: 'error', output: 'record unavailable' };
         if (input === 'business-failure') return { success: false, output: 'record unavailable' };
         if (input === 'business-zero') return { exitCode: 0, output: 'ordinary tool result' };
-        if (input === 'mcp servers') return { success: true, output: 'records  connected  Record service' };
+        if (input === 'mcp servers') return serverResult ?? { success: true, output: 'records  connected  Record service' };
         return { success: true, exitCode: input === 'business-exit' ? 7 : 0, output: 'ordinary tool result' };
       },
     },
   });
   return {
-    events, executions, requests, checkpoints, session,
+    events, executions, requests, checkpoints, normalized, session,
     renewals: () => events.filter(({ type }) => type === 'tool_budget_renewal'),
     results: () => events.filter(({ type }) => type === 'tool_result'),
     notices: () => events.filter(({ type, output }) => type === 'tool_result' && output.includes('[Harness Notice]')),
@@ -191,7 +193,98 @@ test('MCP server, tool, and schema discovery surface the host control with exist
   assert.deepEqual(JSON.parse(description.output).inputSchema, { type: 'object', properties: {}, additionalProperties: false });
   assert.deepEqual(f.executions.map(({ input }) => input), [...repeat('business-exit', 9), 'mcp servers', 'business-exit']);
   assert.deepEqual(f.renewals().map(({ reason, remaining, consecutiveErrors }) => [reason, remaining, consecutiveErrors]),
-    [['consecutive_errors', 118, 10]]);
+    [['approved', 181, 1]]);
+});
+
+test('failed ToolPort server discovery is the tenth business failure in native and text mode', async (t) => {
+  for (const [mode, serverCall] of [['native', ['mcp servers']], ['text', 'mcp servers']]) {
+    await t.test(mode, async () => {
+      const output = 'Record service unavailable';
+      const f = fixture([...repeat('business-exit', 9), 'mcp tools harness', serverCall, renew], {
+        serverResult: { success: false, exitCode: 7, backend: 'browser', output },
+      });
+      await f.session.run('Review records');
+      const result = f.results()[10];
+      assert.equal(result.success, false);
+      assert.equal(result.exitCode, 7);
+      assert.equal(result.backend, 'browser');
+      assert.equal(result.output, output + '\n[Harness Notice] Consecutive tool errors: 10/20. Change approach now. The run will force-pause at 20 consecutive errors.');
+      const persisted = f.normalized[10];
+      assert.equal(persisted.success, false);
+      assert.equal(persisted.exitCode, 7);
+      assert.equal(persisted.toolResult, output);
+      assert.equal(persisted.role, mode === 'native' ? 'tool_result' : 'user');
+      assert.deepEqual(f.renewals().map(({ reason, remaining, consecutiveErrors }) => [reason, remaining, consecutiveErrors]),
+        [['consecutive_errors', 118, 10]]);
+    });
+  }
+});
+
+test('pure discovery cannot admit an oversized native batch, including one that would invoke mcp servers', async (t) => {
+  for (const [label, business] of [['business calls', repeat('business-ok', 9)],
+    ['delegated discovery and business calls', ['mcp servers', ...repeat('business-ok', 8)]]]) {
+    await t.test(label, async () => {
+      const f = fixture([['mcp tools harness', ...business]], { maxToolCalls: 8 });
+      await f.session.run('Review records');
+      assert.deepEqual(f.executions, []);
+      assert.equal(f.events.find(({ code }) => code === 'budget_exhausted').remaining, 8);
+      assert.equal(f.end().reason, 'budget_exhausted');
+      assert.equal(f.results().length, 10);
+      assert.deepEqual(f.results().slice(1).map(({ success }) => success), repeat(false, 9));
+      assert.equal(f.checkpoints.at(-1).frame.toolCallId, 'call-1-9');
+    });
+  }
+});
+
+test('a denied renewal never admits the oversized business segment that follows it', async (t) => {
+  const cases = [
+    ['invalid_arguments', [], { maxToolCalls: 8 }, 'mcp call harness renew_tool_budget', 0],
+    ['renewal_limit_reached', [renew, ...repeat('business-ok', 64)], { maxToolCalls: 8, limitRenewals: true, maxRenewals: 1 }, renew, 64],
+    ['consecutive_errors', repeat('business-exit', 10), { maxToolCalls: 18 }, renew, 10],
+  ];
+  for (const [reason, prior, settings, command, businessCount] of cases) {
+    await t.test(reason, async () => {
+      const f = fixture([...prior, [command, ...repeat('business-ok', 9)]], settings);
+      await f.session.run('Review records');
+      assert.equal(f.executions.length, businessCount);
+      assert.equal(f.renewals().at(-1).reason, reason);
+      assert.equal(f.renewals().at(-1).addedToolCalls, 0);
+      assert.equal(f.events.find(({ code }) => code === 'budget_exhausted').remaining, 8);
+      assert.equal(f.end().reason, 'budget_exhausted');
+    });
+  }
+});
+
+test('renewal admission respects provider order and reevaluates a segment after a newly locked renewal', async () => {
+  const late = fixture([[...repeat('business-ok', 9), renew]], { maxToolCalls: 8 });
+  await late.session.run('Review records');
+  assert.equal(late.executions.length, 0);
+  assert.deepEqual(late.renewals(), []);
+  assert.equal(late.events.find(({ code }) => code === 'budget_exhausted').remaining, 8);
+
+  const locked = fixture([...repeat('business-exit', 9), ['business-exit', renew, ...repeat('business-ok', 9)]],
+    { maxToolCalls: 18 });
+  await locked.session.run('Review records');
+  assert.deepEqual(locked.executions.map(({ input }) => input), repeat('business-exit', 10));
+  assert.equal(locked.renewals().at(-1).reason, 'consecutive_errors');
+  assert.equal(locked.events.find(({ code }) => code === 'budget_exhausted').remaining, 8);
+});
+
+test('a known-invalid renewal between business calls cannot split an oversized batch', async () => {
+  const f = fixture([['business-ok', 'mcp call harness renew_tool_budget', ...repeat('business-ok', 8)]],
+    { maxToolCalls: 8 });
+  await f.session.run('Review records');
+  assert.equal(f.executions.length, 0);
+  assert.equal(f.events.find(({ code }) => code === 'budget_exhausted').remaining, 8);
+});
+
+test('an approved renewal still rejects an oversized successor group before any business execution', async () => {
+  const f = fixture([[renew, ...repeat('business-ok', 73)]], { maxToolCalls: 8 });
+  await f.session.run('Review records');
+  assert.deepEqual(f.renewals().map(({ approved, remaining }) => [approved, remaining]), [[true, 72]]);
+  assert.deepEqual(f.executions, []);
+  assert.equal(f.events.find(({ code }) => code === 'budget_exhausted').remaining, 72);
+  assert.equal(f.end().reason, 'budget_exhausted');
 });
 
 test('renewal settings are snapshotted per run and a mixed batch can spend an approved renewal immediately', async () => {
