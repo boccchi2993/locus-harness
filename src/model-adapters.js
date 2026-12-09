@@ -25,6 +25,7 @@
 //    adapter.buildHeaders({ apiKey, apiBase }) → auth/protocol headers
 //    adapter.serializeRequest(input)   → provider request JSON
 //    adapter.prepareHistory(messages)  → replay policy for stored history
+//    adapter.createStream()            -> incremental protocol state
 //    adapter.parseResponse(data)       → normalized response envelope
 //    adapter.isToolingUnsupportedError(err) → explicit request-validation
 //                                       rejection of the tools payload only
@@ -95,6 +96,7 @@ function normalizeCredentialEndpoint(apiBase) {
 function adapterForIdentity(config) {
   const c = config || {};
   const name = c.adapterId || c.dialect;
+  if (name === 'openai-responses') return ResponsesAdapter;
   if (name === 'anthropic-compatible' || c.provider === 'anthropic' || c.dialect === 'anthropic') return AnthropicAdapter;
   if (name === 'openai-compatible' || c.provider === 'openai' || c.dialect === 'openai') return OpenAIAdapter;
   return null;
@@ -232,6 +234,251 @@ function errorMentionsTooling(msg) {
     /(unknown|unrecognized|unexpect|unsupported|not supported|not allowed|invalid|extra)/.test(s);
 }
 
+// SSE frames are delimited by blank lines. Keep partial lines and CRLF
+// boundaries across transport chunks, and join repeated data fields.
+function createSseDecoder() {
+  let line = '';
+  let event = '';
+  let data = [];
+  let skipLF = false;
+  return function* decode(chunk) {
+    let offset = skipLF && chunk.startsWith('\n') ? 1 : 0;
+    if (!chunk) return;
+    skipLF = chunk.endsWith('\r');
+    for (const delimiter of chunk.matchAll(/\r\n?|\n/g)) {
+      if (delimiter.index < offset) continue;
+      line += chunk.slice(offset, delimiter.index);
+      offset = delimiter.index + delimiter[0].length;
+      if (!line) {
+        const frame = data.length ? { event, data: data.join('\n') } : null;
+        event = '';
+        data = [];
+        if (frame) yield frame;
+      } else {
+        const colon = line.indexOf(':');
+        const field = colon < 0 ? line : line.slice(0, colon);
+        const value = colon < 0 ? '' : line.slice(colon + 1).replace(/^ /, '');
+        if (field === 'event') event = value;
+        if (field === 'data') data.push(value);
+      }
+      line = '';
+    }
+    line += chunk.slice(offset);
+  };
+}
+
+function streamError(error) {
+  return makeParseError(error?.message || error?.type || 'provider reported an SSE error');
+}
+
+function createModelStream(adapter) {
+  const decode = createSseDecoder();
+  const protocol = adapter.createStream();
+  return {
+    *push(chunk) {
+      for (const frame of decode(chunk)) {
+        if (frame.data.trim() === '[DONE]' && frame.event !== 'error') {
+          if (adapter === OpenAIAdapter) return true;
+          throw makeParseError('unexpected [DONE] before the provider completion event');
+        }
+        let payload;
+        try { payload = JSON.parse(frame.data); } catch (error) {
+          // Some gateways use a plain-text error event.
+          if (frame.event === 'error') throw streamError({ message: frame.data });
+          throw makeParseError('invalid JSON in model SSE frame');
+        }
+        if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+          throw makeParseError('invalid payload in model SSE frame');
+        }
+        const type = payload.type || frame.event;
+        if (type === 'error' || frame.event === 'error' || payload.error) {
+          throw streamError(payload.error || payload);
+        }
+        const events = [];
+        const done = protocol.consume(type, payload, (event) => events.push(event));
+        yield* events;
+        if (done) return true;
+      }
+      return false;
+    },
+    result: protocol.result,
+  };
+}
+
+function emitText(emit, type, delta, index) {
+  if (typeof delta === 'string' && delta) emit({ type, delta, index });
+}
+
+function toolEvent(type, index, call, details) {
+  return { type, index, id: call.id || '', name: call.name || '', ...details };
+}
+
+function parseFunctionCall(id, name, rawArgs) {
+  let input = null;
+  let argumentsError = null;
+  if (typeof rawArgs === 'string') {
+    try { input = JSON.parse(rawArgs); } catch (e) { argumentsError = 'tool arguments are not valid JSON'; }
+  } else if (rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs)) {
+    input = rawArgs;
+  } else {
+    argumentsError = 'tool arguments missing or not a JSON string';
+  }
+  return {
+    id: typeof id === 'string' ? id : '',
+    name: typeof name === 'string' ? name : '',
+    input,
+    argumentsError,
+  };
+}
+
+function orderedEntries(items) {
+  return [...items.entries()].sort(([a], [b]) => a - b);
+}
+
+function createChatStream() {
+  let message = { role: 'assistant', content: null };
+  const data = { choices: [{}] };
+  const tools = new Map();
+  return {
+    consume(type, chunk, emit) {
+      for (const field of ['id', 'model', 'system_fingerprint', 'service_tier']) {
+        if (chunk[field] != null) data[field] = chunk[field];
+      }
+      if (chunk.usage) data.usage = { ...data.usage, ...chunk.usage };
+      const choice = chunk.choices?.find((item, index) => (item.index ?? index) === 0);
+      if (!choice) return false;
+
+      const { content, reasoning_content, reasoning, tool_calls, ...fields } = choice.delta || {};
+      message = { ...message, ...fields };
+      if (typeof content === 'string') {
+        message.content = (message.content || '') + content;
+        emitText(emit, 'text_delta', content, 0);
+      }
+      for (const [field, delta] of [['reasoning_content', reasoning_content], ['reasoning', reasoning]]) {
+        if (typeof delta === 'string') message[field] = (message[field] || '') + delta;
+      }
+      emitText(emit, 'reasoning_delta', reasoning_content ?? reasoning, 0);
+
+      for (const [position, part] of (tool_calls || []).entries()) {
+        const index = part.index ?? position;
+        const previous = tools.get(index);
+        const call = previous || { id: '', type: 'function', function: { name: '' } };
+        const fn = part.function || {};
+        if (typeof part.id === 'string') call.id += part.id;
+        if (part.type) call.type = part.type;
+        if (typeof fn.name === 'string') call.function.name += fn.name;
+        if (!previous) {
+          tools.set(index, call);
+          emit(toolEvent('tool_call_start', index, { id: call.id, name: call.function.name }));
+        }
+        if (typeof fn.arguments === 'string') {
+          call.function.arguments = (call.function.arguments || '') + fn.arguments;
+        } else if (fn.arguments && typeof fn.arguments === 'object') {
+          call.function.arguments = fn.arguments;
+        }
+        if (fn.arguments || (previous && (part.id || fn.name))) {
+          emit(toolEvent('tool_call_delta', index, { id: call.id, name: call.function.name }, {
+            delta: typeof fn.arguments === 'string' ? fn.arguments : '',
+          }));
+        }
+      }
+      if (choice.finish_reason) data.choices[0].finish_reason = choice.finish_reason;
+      return false;
+    },
+    result(emit) {
+      if (tools.size) {
+        message.tool_calls = orderedEntries(tools).map(([index, call]) => {
+          const normalized = parseFunctionCall(call.id, call.function.name, call.function.arguments);
+          emit(toolEvent('tool_call_done', index, normalized, { toolCall: normalized }));
+          return call;
+        });
+      }
+      data.choices[0].message = message;
+      const result = OpenAIAdapter.parseResponse(data);
+      if (!result.reasoning && message.reasoning) {
+        result.reasoning = message.reasoning;
+        result.reasoningType = 'raw';
+      }
+      return result;
+    },
+  };
+}
+
+function createAnthropicStream() {
+  const blocks = new Map();
+  let message;
+  let thinkingBlocks = 0;
+  return {
+    consume(type, payload, emit) {
+      if (type === 'message_start') {
+        message = { ...payload.message, content: [] };
+        return false;
+      }
+      if (type === 'ping') return false;
+      if (!message) throw makeParseError('Anthropic SSE event before message_start');
+      const { index, delta = {} } = payload;
+      if (type === 'content_block_start') {
+        const block = { ...payload.content_block };
+        blocks.set(index, { block, args: '', stopped: false });
+        if (block.type === 'tool_use') {
+          emit(toolEvent('tool_call_start', index, block));
+        } else if (block.type === 'thinking') {
+          if (thinkingBlocks++) emitText(emit, 'reasoning_delta', '\n', index);
+          emitText(emit, 'reasoning_delta', block.thinking, index);
+        } else if (block.type === 'text') {
+          emitText(emit, 'text_delta', block.text, index);
+        }
+      } else if (type === 'content_block_delta' || type === 'content_block_stop') {
+        const entry = blocks.get(index);
+        if (!entry || entry.stopped) throw makeParseError('Anthropic SSE event for an inactive content block');
+        const { block } = entry;
+        if (type === 'content_block_stop') {
+          entry.stopped = true;
+          if (block.type === 'tool_use') {
+            if (entry.args) {
+              try { block.input = JSON.parse(entry.args); } catch (e) { block.input = null; }
+            }
+            const toolCall = anthropicToolCall(block);
+            emit(toolEvent('tool_call_done', index, toolCall, { toolCall }));
+          }
+        } else if (delta.type === 'text_delta' || delta.type === 'thinking_delta') {
+          const field = delta.type === 'text_delta' ? 'text' : 'thinking';
+          block[field] = (block[field] || '') + delta[field];
+          emitText(emit, field === 'text' ? 'text_delta' : 'reasoning_delta', delta[field], index);
+        } else if (delta.type === 'signature_delta') {
+          block.signature = (block.signature || '') + delta.signature;
+        } else if (delta.type === 'input_json_delta') {
+          entry.args += delta.partial_json;
+          emit(toolEvent('tool_call_delta', index, block, { delta: delta.partial_json }));
+        } else if (delta.type === 'citations_delta') {
+          (block.citations ||= []).push(delta.citation);
+        }
+      } else if (type === 'message_delta') {
+        message = { ...message, ...delta };
+        if (payload.usage) message.usage = { ...message.usage, ...payload.usage };
+      }
+      return type === 'message_stop';
+    },
+    result() {
+      if ([...blocks.values()].some(({ stopped }) => !stopped)) {
+        throw makeParseError('Anthropic SSE message stopped before all content blocks finished');
+      }
+      message.content = orderedEntries(blocks).map(([, entry]) => entry.block);
+      return AnthropicAdapter.parseResponse(message);
+    },
+  };
+}
+
+function anthropicToolCall(part) {
+  const validInput = part.input && typeof part.input === 'object' && !Array.isArray(part.input);
+  return {
+    id: typeof part.id === 'string' ? part.id : '',
+    name: typeof part.name === 'string' ? part.name : '',
+    input: validInput ? part.input : null,
+    argumentsError: validInput ? null : 'tool_use input is not an object',
+  };
+}
+
 // ---------- OpenAI-compatible adapter ----------
 const OpenAIAdapter = {
   dialect: 'openai',
@@ -239,6 +486,8 @@ const OpenAIAdapter = {
   providerFamily: 'openai',
   rawHistoryModelPortable: false,
   protocolVersion: 'chat-completions-v1',
+  streamRequest: { stream: true, stream_options: { include_usage: true } },
+  createStream: createChatStream,
 
   isRawReplayCompatible(sessionMeta, currentConfig) {
     return rawReplayIdentityCompatible(this, sessionMeta, currentConfig);
@@ -349,22 +598,7 @@ const OpenAIAdapter = {
         for (const c of msg.tool_calls) {
           if (!c || typeof c !== 'object') continue;
           const fn = c.function || {};
-          let input = null;
-          let argumentsError = null;
-          const rawArgs = fn.arguments;
-          if (typeof rawArgs === 'string') {
-            try { input = JSON.parse(rawArgs); } catch (e) { argumentsError = 'tool arguments are not valid JSON'; }
-          } else if (rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs)) {
-            input = rawArgs; // some compatible providers send an object directly
-          } else {
-            argumentsError = 'tool arguments missing or not a JSON string';
-          }
-          toolCalls.push({
-            id: typeof c.id === 'string' ? c.id : '',
-            name: typeof fn.name === 'string' ? fn.name : '',
-            input: input,
-            argumentsError: argumentsError,
-          });
+          toolCalls.push(parseFunctionCall(c.id, fn.name, fn.arguments));
         }
       }
       const envelope = {
@@ -414,6 +648,8 @@ const AnthropicAdapter = {
   providerFamily: 'anthropic',
   rawHistoryModelPortable: false,
   protocolVersion: 'messages-v1',
+  streamRequest: { stream: true },
+  createStream: createAnthropicStream,
 
   isRawReplayCompatible(sessionMeta, currentConfig) {
     return rawReplayIdentityCompatible(this, sessionMeta, currentConfig);
@@ -559,15 +795,7 @@ const AnthropicAdapter = {
       .join('\n') || null;
     const toolCalls = data.content
       .filter((part) => part && part.type === 'tool_use')
-      .map((part) => {
-        const validInput = part.input && typeof part.input === 'object' && !Array.isArray(part.input);
-        return {
-          id: typeof part.id === 'string' ? part.id : '',
-          name: typeof part.name === 'string' ? part.name : '',
-          input: validInput ? part.input : null,
-          argumentsError: validInput ? null : 'tool_use input is not an object',
-        };
-      });
+      .map(anthropicToolCall);
 
     const envelope = {
       content: text,
@@ -600,12 +828,193 @@ const AnthropicAdapter = {
   },
 };
 
+// Responses uses a different wire format and replay identity from Chat
+// Completions, even when both endpoints live on the same server.
+function createResponsesStream() {
+  const calls = new Map();
+  let response;
+  function updateCall(index, item, emit) {
+    const previous = calls.get(index);
+    const call = { ...previous, ...item };
+    if (!item.arguments && previous?.arguments) call.arguments = previous.arguments;
+    calls.set(index, call);
+    if (!previous) emit(toolEvent('tool_call_start', index, { id: call.call_id, name: call.name }));
+    return call;
+  }
+  function completeCall(index, item, emit) {
+    const call = updateCall(index, item, emit);
+    if (call.done) return;
+    call.done = true;
+    const toolCall = parseFunctionCall(call.call_id, call.name, call.arguments);
+    emit(toolEvent('tool_call_done', index, toolCall, { toolCall }));
+  }
+  return {
+    consume(type, payload, emit) {
+      const index = payload.output_index;
+      if (type === 'response.output_text.delta') {
+        emitText(emit, 'text_delta', payload.delta, index);
+      } else if (type === 'response.reasoning_summary_text.delta' || type === 'response.reasoning_text.delta') {
+        emitText(emit, 'reasoning_delta', payload.delta, index);
+      } else if (type === 'response.output_item.added' && payload.item?.type === 'function_call') {
+        updateCall(index, payload.item, emit);
+      } else if (type === 'response.function_call_arguments.delta') {
+        const call = calls.get(index);
+        if (!call) throw makeParseError('Responses SSE arguments delta before function call started');
+        call.arguments = (call.arguments || '') + payload.delta;
+        emit(toolEvent('tool_call_delta', index, { id: call.call_id, name: call.name }, { delta: payload.delta }));
+      } else if (type === 'response.function_call_arguments.done') {
+        updateCall(index, { arguments: payload.arguments, ...(payload.name ? { name: payload.name } : {}) }, emit);
+      } else if (type === 'response.output_item.done' && payload.item?.type === 'function_call') {
+        completeCall(index, payload.item, emit);
+      } else if (type === 'response.failed') {
+        throw streamError(payload.response?.error);
+      } else if (type === 'response.completed' || type === 'response.incomplete') {
+        response = payload.response;
+        return true;
+      }
+      return false;
+    },
+    result(emit) {
+      if (!Array.isArray(response?.output)) throw makeParseError('Responses SSE completion frame has no output');
+      response = {
+        ...response,
+        output: response.output.map((item, index) => {
+          if (item.type !== 'function_call') return item;
+          completeCall(index, item, emit);
+          const { done, ...call } = calls.get(index);
+          return call;
+        }),
+      };
+      return ResponsesAdapter.parseResponse(response);
+    },
+  };
+}
+
+const ResponsesAdapter = {
+  dialect: 'openai-responses',
+  adapterId: 'openai-responses',
+  providerFamily: 'openai',
+  rawHistoryModelPortable: false,
+  protocolVersion: 'responses-v1',
+  buildHeaders: OpenAIAdapter.buildHeaders,
+  isRawReplayCompatible: OpenAIAdapter.isRawReplayCompatible,
+  validateRawReplay: OpenAIAdapter.validateRawReplay,
+  isToolingUnsupportedError: OpenAIAdapter.isToolingUnsupportedError,
+  streamRequest: { stream: true },
+  createStream: createResponsesStream,
+
+  buildEndpoints(apiBase) {
+    const root = String(apiBase || '').replace(/\/+$/, '');
+    if (root.endsWith('/responses')) return [root];
+    return [root + '/responses', root + '/v1/responses'];
+  },
+
+  inspectRawReplayFrame(frame) {
+    const raw = frame && frame.raw;
+    if (raw?.role !== 'assistant') return OpenAIAdapter.inspectRawReplayFrame(frame);
+    if (!Array.isArray(raw.output)) throw new Error('Responses raw replay output is malformed');
+    // Reuse the normalized classification and validation of function-call
+    // ids and names, with Responses' call_id as the tool-result join key.
+    const tool_calls = raw.output.filter((item) => item?.type === 'function_call')
+      .map((item) => ({ id: item.call_id, function: { name: item.name } }));
+    return OpenAIAdapter.inspectRawReplayFrame({ raw: { role: 'assistant', tool_calls } });
+  },
+
+  prepareHistory(messages) {
+    const items = [];
+    for (const message of messages || []) {
+      if (isNeutralToolResult(message)) {
+        items.push({ type: 'function_call_output', call_id: message.toolCallId, output: neutralResultText(message) });
+      } else if (message.role === 'assistant' && Array.isArray(message.output)) {
+        items.push(...message.output);
+      } else {
+        // Semantic history (including history from a different protocol)
+        // reaches this adapter as role/content and optional Chat-shaped calls.
+        let content = message.content;
+        if (isSemanticRichContent(message)) {
+          content = openaiRichContentParts(content).map((part) => part.type === 'text'
+            ? { type: 'input_text', text: part.text }
+            : { type: 'input_image', image_url: part.image_url.url, detail: 'auto' });
+        }
+        if (content) items.push({ role: message.role, content });
+        for (const call of message.tool_calls || []) {
+          items.push({
+            type: 'function_call', call_id: call.id, name: call.function.name, arguments: call.function.arguments,
+          });
+        }
+      }
+    }
+    return items;
+  },
+
+  serializeRequest(input) {
+    // Replay output items using the local history, including encrypted
+    // reasoning state, without depending on server-stored response IDs.
+    const body = {
+      model: input.model,
+      input: this.prepareHistory(input.messages),
+      store: false,
+      include: ['reasoning.encrypted_content'],
+    };
+    if (input.system) body.instructions = input.system;
+    if (input.max_tokens) body.max_output_tokens = input.max_tokens;
+    if (input.reasoning) body.reasoning = input.reasoning;
+    if (input.tools?.length) {
+      body.tools = input.tools.map((tool) => ({
+        type: 'function', name: tool.name, description: tool.description, parameters: tool.inputSchema, strict: false,
+      }));
+    }
+    return body;
+  },
+
+  parseResponse(data) {
+    if (data.error) throw streamError(data.error);
+    if (!Array.isArray(data.output)) throw makeParseError('Responses API payload has no output');
+    const text = [];
+    const summaries = [];
+    const reasoningText = [];
+    const toolCalls = [];
+    for (const item of data.output) {
+      if (item?.type === 'message') {
+        for (const part of item.content || []) {
+          if (part.type === 'output_text') text.push(part.text);
+        }
+      } else if (item?.type === 'reasoning') {
+        for (const part of item.summary || []) {
+          if (part.type === 'summary_text') summaries.push(part.text);
+        }
+        for (const part of item.content || []) {
+          if (part.type === 'reasoning_text') reasoningText.push(part.text);
+        }
+      } else if (item?.type === 'function_call') {
+        toolCalls.push(parseFunctionCall(item.call_id, item.name, item.arguments));
+      }
+    }
+    const content = text.join('');
+    const reasoning = summaries.join('\n') || reasoningText.join('\n') || null;
+    const stopReason = data.incomplete_details?.reason || data.status || null;
+    if (!content && !toolCalls.length) throw makeParseError('Responses API returned no visible text or tool calls (' + stopReason + ')');
+    return {
+      content,
+      reasoning,
+      reasoningType: reasoning ? (summaries.length ? 'summary' : 'raw') : null,
+      toolCalls: toolCalls.length ? toolCalls : null,
+      rawMessage: { role: 'assistant', content, output: data.output },
+      stopReason,
+      usage: data.usage || null,
+      providerMetadata: pickMetadata({ id: data.id, model: data.model, service_tier: data.service_tier }),
+      truncated: stopReason === 'max_output_tokens',
+    };
+  },
+};
+
 // ---------- adapter selection ----------
 // Explicit dialect always wins; 'auto' falls back to endpoint-shape
 // detection. An explicit dialect makes ANY hostname usable — enterprise
 // gateways and self-hosted relays included.
 const PROVIDER_ADAPTERS = {
   openai: OpenAIAdapter,
+  'openai-responses': ResponsesAdapter,
   anthropic: AnthropicAdapter,
 };
 
@@ -615,7 +1024,7 @@ function getProviderAdapter(config) {
   const name = requested === 'auto' ? detectDialect(c.apiBase) : requested;
   const adapter = PROVIDER_ADAPTERS[name];
   if (!adapter) {
-    throw new Error('unknown API dialect "' + requested + '" (expected: auto, openai, anthropic)');
+    throw new Error('unknown API dialect "' + requested + '" (expected: auto, openai, openai-responses, anthropic)');
   }
   return adapter;
 }
@@ -703,4 +1112,4 @@ export {
 };
 // detectDialect is package-internal surface consumed by the in-package
 // model suites only — NOT part of the public entry.
-export { detectDialect };
+export { detectDialect, createModelStream };

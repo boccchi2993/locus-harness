@@ -9,6 +9,7 @@ const SUITES = [
   // model protocol + transport
   'model.test.mjs',
   'model-adapters.test.mjs',
+  'model-streaming.test.mjs',
   'model-adapters-image.test.mjs',
   'native-tools.test.mjs',
   'tool-output-path.test.mjs',

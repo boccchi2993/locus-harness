@@ -68,6 +68,35 @@ table and the ownership decisions.
 License: Apache-2.0 (see [LICENSE](LICENSE)). Provenance: source commit, per-file blob
 SHAs and extraction mapping are recorded in [docs/PROVENANCE.md](docs/PROVENANCE.md).
 
+## Streaming model calls
+
+`createModelClient(...).call(body, { onDelta, signal, timeoutMs, stream })`
+returns the usual `Promise<ModelEnvelope>`. Pass `onDelta(event)` to request SSE.
+The client uses the JSON request path when the callback is omitted or `stream`
+is `false`. `callText` accepts the same options and returns the final text.
+
+Chat Completions (including DeepSeek) and Anthropic Messages use the existing
+dialect configuration. Set `config.dialect` to `'openai-responses'` for the
+OpenAI Responses endpoint. Pass `body.reasoning` for Responses options such as
+`{ summary: 'auto' }` when the model supports reasoning summaries.
+
+| Event type | Fields |
+| --- | --- |
+| `text_delta`, `reasoning_delta` | `delta` is the new text, `index` identifies the provider block or item. |
+| `tool_call_start` | `index`, `id`, `name` identify the call as information becomes available. |
+| `tool_call_delta` | `index`, `id`, `name`, `delta` (the next argument string fragment). |
+| `tool_call_done` | `index`, `id`, `name`, `toolCall` (`{ id, name, input, argumentsError }`). |
+| `usage` | `usage` contains the final provider counters when supplied. |
+| `finish` | `stopReason`, `truncated`. |
+| `error`, `abort` | `error` is also the rejection reason of the returned promise. |
+
+The client waits for asynchronous delta callbacks before reading further.
+Use the final envelope for replay and tool execution. A gateway that returns
+JSON can still supply a final envelope, with `usage` and `finish` events
+where applicable. Terminal `error` and `abort` notifications leave the request
+rejection intact if the callback fails. A callback exception during streaming
+rejects the request as `StreamCallbackError` with the original `cause`.
+
 ## Development and consumption
 
 ```bash
