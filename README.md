@@ -1,14 +1,21 @@
 # locus-harness
 
-Locus Harness — model-driven agent execution and orchestration, extracted from the
-[Locus product repository](https://github.com/boccchi2993/Locus-browser-agent-runtime).
+Locus Harness is the headless orchestration core for model-driven agents in
+web applications. This framework-free ES module provides agent sessions,
+task lifecycle, provider adapters and SSE streaming, approvals, capability
+composition, and tool budgets. Hosts provide model, tool, and storage ports.
+Harness does not own the browser VFS, Pyodide runtime, or Product UI.
 
-**Status: repository split complete; implementation merged into `main`.**
-This repository is the authoritative Harness implementation. It operates without
-[locus-runtime](https://github.com/boccchi2993/locus-runtime), using injected tools and storage ports.
-[locus-product](https://github.com/boccchi2993/locus-product) composes the two independent packages.
-See the [M4b mainline verification](https://github.com/boccchi2993/locus-product/blob/main/docs/M4B-MAINLINE-VERIFICATION.md)
-and [maintenance TODO](TODO.md) for remaining test-infrastructure work.
+Embed Harness alone when your host already provides tools and storage, or
+pair it with [locus-runtime](https://github.com/boccchi2993/locus-runtime)
+for browser-local VFS, shell, and Python execution.
+
+**Start here:** [Locus overview and headless embedding guide](https://github.com/boccchi2993/locus-product/blob/main/README.md) ·
+[For AI agents: reading guide](https://github.com/boccchi2993/locus-product/blob/main/docs/AGENT-READING-GUIDE.md)
+
+**Try it:** [Locus reference workbench](https://locus-browser-agent-runtime.pages.dev)
+
+**Repository history:** [M4B mainline verification (archived)](https://github.com/boccchi2993/locus-product/blob/main/docs/archive/M4B-MAINLINE-VERIFICATION.md) · [Harness provenance](docs/PROVENANCE.md) · [Maintenance TODO](TODO.md)
 
 Owns (independent of the Runtime and the Product):
 
