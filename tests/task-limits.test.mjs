@@ -56,12 +56,12 @@ function newSession(overrides) {
 const WS_A = { name: 'A' };
 // The exact owner-specified wording (2026-10-31): a wording drift here is
 // a regression — user-facing continue/abort flows depend on it.
-const REMINDER_10 = '[Locus: 本任务还剩 10 次工具调用。请尽快收尾，并向用户说明已完成和未完成的部分；用户发送“继续”即可在同一对话中接着做。]';
-const REMINDER_3 = '[Locus: 本任务还剩 3 次工具调用。请尽快收尾，并向用户说明已完成和未完成的部分；用户发送“继续”即可在同一对话中接着做。]';
+const REMINDER_10 = '[Harness Notice] Remaining tool calls: 10. If the task is unfinished, call the built-in MCP tool `renew_tool_budget` to add 64 tool calls.';
 const ABORT = (n) => '已达到本任务的工具调用上限（' + n + ' 次），任务已暂停。发送“继续”可以在同一对话里接着做；也可以在设置中调高上限。';
 const TRUNCATED_ARGS = '工具调用参数不完整：本轮输出达到了输出上限（max_tokens），参数被截断。'
   + '请把大文件分多次写入（每次一个较小的文件或片段），或在设置中调高“单次回复输出上限”。';
-const isReminder = (e) => e.type === 'tool_result' && String(e.output).includes('[Locus: 本任务还剩');
+const isReminder = (e) => e.type === 'tool_result' && String(e.output).includes('[Harness Notice]');
+const NO_KEYS = 'invalid tool arguments for bash: expected {"input": "<shell command string>"}. Received top-level keys and types: (none; received null).';
 
 async function run() {
   // ---------- TL1. defaults + the exported surface keeps its names ----------
@@ -97,13 +97,13 @@ async function run() {
     await session.run('loop', { workspace: WS_A });
     check('TL2 a configured cap of 20 stops the loop at exactly 20 calls',
       modelCalls === 20 && toolExecs === 20, 'model=' + modelCalls + ' tools=' + toolExecs);
-    const limitWarn = events.find((e) => e.type === 'warning' && e.code === 'iteration_limit');
+    const limitWarn = events.find((e) => e.type === 'warning' && e.code === 'budget_exhausted');
     check('TL2b abort message states the effective cap and the continue instruction, verbatim',
       !!limitWarn && limitWarn.message === ABORT(20), limitWarn && limitWarn.message);
-    check('TL2c task_end reason iteration_limit',
-      events.some((e) => e.type === 'task_end' && e.reason === 'iteration_limit'), '');
+    check('TL2c task_end reason budget_exhausted',
+      events.some((e) => e.type === 'task_end' && e.reason === 'budget_exhausted'), '');
     const reminded = events.filter(isReminder);
-    check('TL2d the remaining-10 reminder still fires once under a 20-cap (20 is not < 20, so only that one)',
+    check('TL2d the remaining-10 reminder fires once under a 20-call budget',
       reminded.length === 1 && reminded[0].output === 'ok\n' + REMINDER_10,
       JSON.stringify(reminded.map((e) => e.output)));
   }
@@ -164,14 +164,14 @@ async function run() {
       'calls=' + toolCalls + ' reminded=' + reminded.length);
     const feedback = session.history.filter((h) => h.role === 'user' && String(h.content).includes('<tool_result>'));
     check('TL5b exactly one model-visible feedback turn carries the reminder',
-      feedback.filter((h) => String(h.content).includes('[Locus: 本任务还剩')).length === 1,
+      feedback.filter((h) => String(h.content).includes('[Harness Notice]')).length === 1,
       'feedback=' + feedback.length);
     check('TL5c the abort after the 128th call states 128, verbatim',
-      events.some((e) => e.type === 'warning' && e.code === 'iteration_limit' && e.message === ABORT(128)),
-      events.filter((e) => e.code === 'iteration_limit').map((e) => e.message).join(''));
+      events.some((e) => e.type === 'warning' && e.code === 'budget_exhausted' && e.message === ABORT(128)),
+      events.filter((e) => e.code === 'budget_exhausted').map((e) => e.message).join(''));
   }
 
-  // ---------- TL6. a small cap (< 20) also reminds at 3 remaining ----------
+  // ---------- TL6. a small budget uses the same 10-call threshold ----------
   {
     const { session, events } = newSession({
       maxToolCalls: 12,
@@ -180,13 +180,11 @@ async function run() {
     });
     await session.run('loop', { workspace: WS_A });
     const reminded = events.filter(isReminder);
-    check('TL6 a 12-cap reminds at 10 remaining AND at 3 remaining, once each, in that order',
-      reminded.length === 2
-      && reminded[0].output === 'ok\n' + REMINDER_10
-      && reminded[1].output === 'ok\n' + REMINDER_3,
+    check('TL6 a 12-call budget reminds at 10 remaining only',
+      reminded.length === 1 && reminded[0].output === 'ok\n' + REMINDER_10,
       JSON.stringify(reminded.map((e) => e.output)));
     check('TL6b the abort after the 12th call states 12, verbatim',
-      events.some((e) => e.type === 'warning' && e.code === 'iteration_limit' && e.message === ABORT(12)), '');
+      events.some((e) => e.type === 'warning' && e.code === 'budget_exhausted' && e.message === ABORT(12)), '');
   }
 
   // ---------- TL7. a known context window tightens the result cap to a fifth of it ----------
@@ -223,7 +221,7 @@ async function run() {
     }));
     const res = events.find((e) => e.type === 'tool_result' && e.success === false);
     check('TL8 a length-truncated unparseable tool call gets the actionable message, verbatim',
-      !!res && res.output === TRUNCATED_ARGS, res && res.output);
+      !!res && res.output === NO_KEYS + '\n' + TRUNCATED_ARGS, res && res.output);
   }
 
   {
@@ -234,17 +232,18 @@ async function run() {
     }));
     const res = events.find((e) => e.type === 'tool_result' && e.success === false);
     check('TL8b a max_tokens-truncated call missing the "input" string gets the same message',
-      !!res && res.output === TRUNCATED_ARGS, res && res.output);
+      !!res && res.output === 'invalid tool arguments for bash: expected {"input": "<shell command string>"}. Received top-level keys and types: "wrong" (number).\n'
+        + TRUNCATED_ARGS, res && res.output);
   }
 
   {
-    // NOT length-truncated → the original invalid-arguments text is kept.
+    // A non-truncated validation failure does not get token-budget advice.
     const { events } = await runTaskEvents(() => envelope('', {
       toolCalls: [{ id: 'c1', name: 'bash', input: null, argumentsError: 'tool arguments are not valid JSON' }],
     }));
     const res = events.find((e) => e.type === 'tool_result' && e.success === false);
-    check('TL8c a non-length params error keeps the original message',
-      !!res && res.output === 'invalid tool arguments: tool arguments are not valid JSON',
+    check('TL8c a non-length params error gives the schema without token-budget advice',
+      !!res && res.output === NO_KEYS,
       res && res.output);
   }
 

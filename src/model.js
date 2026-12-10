@@ -11,7 +11,7 @@
 //  are DELETED — consumers pass a config object to createModelClient.
 //  Algorithmic content unchanged.
 // ============================================================
-import { getProviderAdapter } from './model-adapters.js';
+import { createModelStream, getProviderAdapter } from './model-adapters.js';
 //  Adapted from Whoami_Cli_game: LLM API client over any HTTPS
 //  endpoint, plus an optional CORS proxy.
 //
@@ -42,7 +42,7 @@ import { getProviderAdapter } from './model-adapters.js';
 //    TimeoutError         — client deadline hit (never blindly re-requested)
 //    AbortError           — caller cancelled
 // ============================================================
-// Model inference deadline: covers request start → headers → full body.
+// Model inference deadline: JSON request lifetime, or SSE startup and idle.
 // Deliberately longer than ordinary download deadlines — reasoning models
 // can legitimately think for over a minute.
 const MODEL_TIMEOUT_MS = 180000;
@@ -171,7 +171,10 @@ function cancelReaderQuietly(reader) {
 // body loses the race even if the underlying stream never reacts to abort.
 function raceSignal(promise, signal) {
   if (!signal) return promise;
-  if (signal.aborted) return Promise.reject(makeModelCancelledError());
+  if (signal.aborted) {
+    promise.catch(() => {});
+    return Promise.reject(makeModelCancelledError());
+  }
   return new Promise((resolve, reject) => {
     const onAbort = () => reject(makeModelCancelledError());
     signal.addEventListener('abort', onAbort, { once: true });
@@ -182,14 +185,91 @@ function raceSignal(promise, signal) {
   });
 }
 
-// One POST with full-lifecycle deadline (headers AND body), optional
+function emitStreamEvent(onDelta, event, signal) {
+  if (signal.aborted) throw makeModelCancelledError();
+  const callback = Promise.resolve().then(() => {
+    if (signal.aborted) throw makeModelCancelledError();
+    return onDelta(event);
+  }).catch((cause) => {
+    if (signal.aborted) throw makeModelCancelledError();
+    const error = new Error('model stream callback failed', { cause });
+    error.name = 'StreamCallbackError';
+    error.noFallback = true;
+    throw error;
+  });
+  return raceSignal(callback, signal);
+}
+
+async function finishModelStream(envelope, onDelta, signal) {
+  if (envelope.usage) {
+    await emitStreamEvent(onDelta, { type: 'usage', usage: structuredClone(envelope.usage) }, signal);
+  }
+  await emitStreamEvent(onDelta, {
+    type: 'finish', stopReason: envelope.stopReason, truncated: envelope.truncated,
+  }, signal);
+  return envelope;
+}
+
+async function readModelStream(res, adapter, onDelta, signal, onChunk) {
+  if (!res.body?.getReader) throw makeParseError('model SSE response has no readable body');
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  const stream = createModelStream(adapter);
+  let received = 0;
+  let eof = false;
+  try {
+    const contentLength = Number.parseInt(headerValue(res, 'content-length') || '', 10);
+    if (contentLength > MODEL_MAX_RESPONSE_BYTES) {
+      throw makeParseError('response too large (>' + MODEL_MAX_RESPONSE_BYTES + ' bytes)');
+    }
+    while (!eof) {
+      if (signal.aborted) throw makeModelCancelledError();
+      const { done, value } = await raceSignal(reader.read(), signal);
+      eof = done;
+      if (value?.byteLength) onChunk();
+      received += value?.byteLength || 0;
+      if (received > MODEL_MAX_RESPONSE_BYTES) {
+        throw makeParseError('response too large (>' + MODEL_MAX_RESPONSE_BYTES + ' bytes)');
+      }
+      const events = stream.push(decoder.decode(value, { stream: !done }), done);
+      let next = events.next();
+      while (!next.done) {
+        await emitStreamEvent(onDelta, next.value, signal);
+        next = events.next();
+      }
+      if (next.value) {
+        const finalEvents = [];
+        const envelope = stream.result((event) => finalEvents.push(event));
+        for (const event of finalEvents) await emitStreamEvent(onDelta, event, signal);
+        return await finishModelStream(envelope, onDelta, signal);
+      }
+    }
+    throw new Error('model SSE stream ended before the provider completion marker');
+  } finally {
+    if (!eof) cancelReaderQuietly(reader);
+    reader.releaseLock();
+  }
+}
+
+function reportStreamFailure(onDelta, error) {
+  if (!onDelta || error?.name === 'StreamCallbackError') return;
+  // Terminal error delivery is best-effort and cannot delay rejection or
+  // replace the upstream failure. Observe callback rejections immediately.
+  try {
+    const type = error?.name === 'AbortError' ? 'abort' : 'error';
+    Promise.resolve(onDelta({ type, error })).catch(() => {});
+  } catch (e) { /* preserve the request failure */ }
+}
+
+// One POST with a full-lifecycle deadline for JSON and a first-byte then
+// idle deadline for SSE, optional
 // external cancellation, and a response size cap. `ctx` is the PER-CALL
 // request context captured at call() entry (review round F2):
 // { config, transport, relayAllowed } — the transport and the relay
 // decision of one request are read ONCE, before any await, and every
 // attempt of that request reuses the same captured values. Never a read
 // of a mutable external mid-request.
-async function fetchJsonPost(ctx, fetchUrl, headers, body, opts) {
+async function fetchModelPost(ctx, fetchUrl, headers, body, adapter, opts) {
   const o = opts || {};
   const timeoutMs = o.timeoutMs || MODEL_TIMEOUT_MS;
   const external = o.signal || null;
@@ -197,7 +277,12 @@ async function fetchJsonPost(ctx, fetchUrl, headers, body, opts) {
 
   const controller = new AbortController();
   let timedOut = false;
-  const timer = setTimeout(() => { timedOut = true; controller.abort(); }, timeoutMs);
+  let timer;
+  const resetDeadline = () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => { timedOut = true; controller.abort(); }, timeoutMs);
+  };
+  resetDeadline();
   const onExternalAbort = () => controller.abort();
   if (external) external.addEventListener('abort', onExternalAbort, { once: true });
 
@@ -205,12 +290,21 @@ async function fetchJsonPost(ctx, fetchUrl, headers, body, opts) {
   try {
     try {
       const transport = ctx.transport;
-      res = await transport(fetchUrl, {
+      const pending = transport(fetchUrl, {
         method: 'POST',
         headers: headers,
         body: JSON.stringify(body),
         signal: controller.signal,
       });
+      if (o.onDelta) {
+        const response = Promise.resolve(pending).then((result) => {
+          if (controller.signal.aborted && result.body) cancelReaderQuietly(result.body);
+          return result;
+        });
+        res = await raceSignal(response, controller.signal);
+      } else {
+        res = await pending;
+      }
     } catch (e) {
       if (external && external.aborted) throw makeModelCancelledError();
       if (timedOut) throw makeTimeoutError('model request timed out after ' + timeoutMs + 'ms (waiting for response headers)');
@@ -218,13 +312,26 @@ async function fetchJsonPost(ctx, fetchUrl, headers, body, opts) {
     }
 
     let text;
+    let streaming = false;
+    let receivedChunk = false;
     try {
+      const mime = (headerValue(res, 'content-type') || '').split(';')[0].trim().toLowerCase();
+      if (o.onDelta && res.ok && mime === 'text/event-stream') {
+        streaming = true;
+        return await readModelStream(res, adapter, o.onDelta, controller.signal, () => {
+          receivedChunk = true;
+          resetDeadline();
+        });
+      }
       text = await readTextCapped(res, MODEL_MAX_RESPONSE_BYTES, controller.signal);
     } catch (e) {
       // Classify by failure PHASE: headers already arrived, so a failure
       // here is a body-read failure — never a CORS/transport candidate.
       if (external && external.aborted) throw makeModelCancelledError();
-      if (timedOut) throw makeTimeoutError('model request timed out after ' + timeoutMs + 'ms (response body incomplete)');
+      if (timedOut) {
+        const phase = streaming ? (receivedChunk ? 'SSE stream idle' : 'waiting for first SSE byte') : 'response body incomplete';
+        throw makeTimeoutError('model request timed out after ' + timeoutMs + 'ms (' + phase + ')');
+      }
       if (e && e.noFallback) throw e; // size-cap ParseError etc.
       if (e && (e.cancelled || e.name === 'AbortError')) throw makeModelCancelledError();
       throw makeBodyReadError(res.status, e);
@@ -249,7 +356,15 @@ async function fetchJsonPost(ctx, fetchUrl, headers, body, opts) {
       throw err;
     }
     if (!data) throw makeParseError('响应不是 JSON');
-    return data;
+    const envelope = adapter.parseResponse(data);
+    if (!o.onDelta) return envelope;
+    try {
+      return await finishModelStream(envelope, o.onDelta, controller.signal);
+    } catch (e) {
+      if (external?.aborted) throw makeModelCancelledError();
+      if (timedOut) throw makeTimeoutError('model request timed out after ' + timeoutMs + 'ms (response body incomplete)');
+      throw e;
+    }
   } finally {
     clearTimeout(timer);
     if (external) external.removeEventListener('abort', onExternalAbort);
@@ -263,18 +378,16 @@ function isNetworkError(e) {
   return e instanceof TypeError;
 }
 
-async function tryFetch(ctx, url, headers, body, parser, opts) {
+async function tryFetch(ctx, url, headers, body, adapter, opts) {
   // 1. Explicit proxy configured → always use it.
   if (ctx.config.proxy) {
     const proxy = ctx.config.proxy.replace(/\/+$/, '');
-    const data = await fetchJsonPost(ctx, proxy, Object.assign({}, headers, { 'X-Target-URL': url }), body, opts);
-    return parser(data);
+    return fetchModelPost(ctx, proxy, Object.assign({}, headers, { 'X-Target-URL': url }), body, adapter, opts);
   }
 
   // 2. Direct fetch first.
   try {
-    const data = await fetchJsonPost(ctx, url, headers, body, opts);
-    return parser(data);
+    return await fetchModelPost(ctx, url, headers, body, adapter, opts);
   } catch (e) {
     // 3. Only on genuine network/CORS failure, and only when THIS request's
     //    entry capture said a same-origin /proxy relay exists (the product
@@ -286,8 +399,7 @@ async function tryFetch(ctx, url, headers, body, parser, opts) {
     if (!isNetworkError(e) || !ctx.relayAllowed) throw e;
     const directError = e;
     try {
-      const data = await fetchJsonPost(ctx, '/proxy', Object.assign({}, headers, { 'X-Target-URL': url }), body, opts);
-      return parser(data);
+      return await fetchModelPost(ctx, '/proxy', Object.assign({}, headers, { 'X-Target-URL': url }), body, adapter, opts);
     } catch (e2) {
       // 4. The relay answered → its HTTP/parse error is the AUTHORITATIVE
       //    result of the request (401/402/429/5xx/quota/…). Never mask it
@@ -332,13 +444,14 @@ function isFallbackableError(e) {
 // Returns the response envelope { content, reasoning, reasoningType,
 // toolCalls, rawMessage, stopReason, usage, providerMetadata, truncated }.
 async function runEndpointAttempts(ctx, adapter, headers, requestBody, opts) {
-  const attempts = adapter.buildEndpoints(ctx.config.apiBase).map((url) => ({
-    url: url, h: headers, b: requestBody, p: adapter.parseResponse,
-  }));
+  if (opts.onDelta) {
+    headers = { ...headers, Accept: 'text/event-stream' };
+    requestBody = { ...requestBody, ...adapter.streamRequest };
+  }
   let firstErr = null;
-  for (const attempt of attempts) {
+  for (const url of adapter.buildEndpoints(ctx.config.apiBase)) {
     try {
-      return await tryFetch(ctx, attempt.url, attempt.h, attempt.b, attempt.p, opts);
+      return await tryFetch(ctx, url, headers, requestBody, adapter, opts);
     } catch (e) {
       if (isAuthoritativeError(e)) throw e;       // 401/402/403/429: stop now
       if (!isFallbackableError(e)) throw e;       // HTTP errors, parse errors, timeouts, cancellations
@@ -381,7 +494,8 @@ export function createModelClient(opts) {
   const relayEligible = typeof o.relayEligible === 'function' ? o.relayEligible : function () { return false; };
 
   // Structured model call. opts.signal cancels the request; opts.transport
-  // may override the client transport for this one call.
+  // may override the client transport for this one call. opts.onDelta
+  // opts into SSE unless opts.stream is false. See README for event shapes.
   //
   // REQUEST CONTEXT (review round F2): the relay decision, the transport
   // and the deadline/cancellation options of ONE request are captured at
@@ -392,13 +506,23 @@ export function createModelClient(opts) {
   // call() captures fresh values.
   async function call(body, opts2) {
     const o2 = opts2 || {};
+    const onDelta = o2.stream !== false && typeof o2.onDelta === 'function' ? o2.onDelta : null;
+    try {
+      return await request(body, o2, onDelta);
+    } catch (error) {
+      reportStreamFailure(onDelta, error);
+      throw error;
+    }
+  }
+
+  async function request(body, o2, onDelta) {
     const reqCtx = {
       config: config,
       transport: typeof o2.transport === 'function' ? o2.transport
         : (clientTransport || fetch),
       relayAllowed: !!relayEligible(),
     };
-    const reqOpts = { timeoutMs: o2.timeoutMs, signal: o2.signal };
+    const reqOpts = { timeoutMs: o2.timeoutMs, signal: o2.signal, onDelta };
     const key = config.apiKey;
     const adapter = getProviderAdapter({ dialect: config.dialect, apiBase: config.apiBase });
     const headers = adapter.buildHeaders({ apiKey: key, apiBase: config.apiBase });
@@ -434,9 +558,8 @@ export function createModelClient(opts) {
   async function verify() {
     const body = {
       model: config.model || 'deepseek-flash',
-      // 128: reasoning models may spend tokens on internal thinking before
-      // emitting the visible text block; 8 was too small to ever see one.
-      max_tokens: 128,
+      // Reasoning models may spend tokens on thinking before emitting OK.
+      max_tokens: 1024,
       system: '只回复 OK。',
       messages: [{ role: 'user', content: 'OK' }],
     };

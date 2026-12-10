@@ -253,7 +253,7 @@ async function run() {
   reset('https://api.deepseek.com/anthropic');
   queue.push(ANTHROPIC_OK);
   await client.verify();
-  check('L verifyConnection max_tokens is 128', calls[0].body.max_tokens === 128, 'max_tokens=' + calls[0].body.max_tokens);
+  check('L verifyConnection max_tokens is 1024', calls[0].body.max_tokens === 1024, 'max_tokens=' + calls[0].body.max_tokens);
 
   // ---------- M. auto /proxy fallback preserves authoritative relay errors (F08) ----------
   hosted = true; // the old page-level 'https:' state → relay fallback available

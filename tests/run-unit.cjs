@@ -9,6 +9,7 @@ const SUITES = [
   // model protocol + transport
   'model.test.mjs',
   'model-adapters.test.mjs',
+  'model-streaming.test.mjs',
   'model-adapters-image.test.mjs',
   'native-tools.test.mjs',
   'tool-output-path.test.mjs',
@@ -22,6 +23,8 @@ const SUITES = [
   // toolResultMaxChars + clamping diagnostics + context-window share +
   // wrap-up reminders + abort/truncation wording)
   'task-limits.test.mjs',
+  'tool-budget.test.mjs',
+  'host-model-integration.test.mjs',
   // approval
   'approval.test.mjs',
   // C3 persistent approval grants (scope 'persistent' + the persistentGrants port)

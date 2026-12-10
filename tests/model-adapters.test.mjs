@@ -88,14 +88,22 @@ async function run() {
     oaiBody.messages[0].role === 'system' && oaiBody.messages[0].content === 's' && !('system' in oaiBody));
   check('R2 openai: model/messages/max_tokens shape',
     oaiBody.model === 'm' && oaiBody.messages[1].role === 'user' && oaiBody.max_tokens === 8);
-  check('R3 openai: max_tokens defaults to 2000',
-    OpenAIAdapter.serializeRequest({ model: 'm', messages: [] }).max_tokens === 2000);
+  const responses = getProviderAdapter({ dialect: 'openai-responses' });
+  for (const maxTokens of [undefined, null, '']) {
+    const input = { model: 'm', messages: [], max_tokens: maxTokens };
+    check('R3 openai: no max_tokens for ' + JSON.stringify(maxTokens),
+      !Object.hasOwn(OpenAIAdapter.serializeRequest(input), 'max_tokens'));
+    check('R3b responses: no max_output_tokens for ' + JSON.stringify(maxTokens),
+      !Object.hasOwn(responses.serializeRequest(input), 'max_output_tokens'));
+  }
+  check('R3c responses: max_tokens maps to max_output_tokens',
+    responses.serializeRequest(BODY).max_output_tokens === 8);
 
   const antBody = AnthropicAdapter.serializeRequest(BODY);
   check('R4 anthropic: system stays top-level',
     antBody.system === 's' && antBody.messages.length === 1 && antBody.messages[0].role === 'user');
-  check('R5 anthropic: max_tokens passed through, no default injected',
-    antBody.max_tokens === 8 && AnthropicAdapter.serializeRequest({ model: 'm', messages: [] }).max_tokens === undefined);
+  check('R5 anthropic: max_tokens passed through or defaults to 16384',
+    antBody.max_tokens === 8 && AnthropicAdapter.serializeRequest({ model: 'm', messages: [] }).max_tokens === 16384);
 
   // ---------- 3. endpoints & headers ----------
   check('E1 openai endpoints: bare + /v1 fallback order',

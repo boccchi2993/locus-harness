@@ -42,6 +42,7 @@ const PACKAGE_OWNED = new Set([
   'src/extension-composition.js',
   'src/approval.js',
   'src/agent.js',
+  'src/tool-budget.js',
 ]);
 const CLOSURE_REQUIRED = [
   'src/task-runner.js',
@@ -53,6 +54,7 @@ const CLOSURE_REQUIRED = [
   'src/extension-composition.js',
   'src/approval.js',
   'src/agent.js',
+  'src/tool-budget.js',
 ];
 
 function importSpecifiers(rel) {

@@ -82,7 +82,7 @@ async function main() {
     check('A native tool → ToolPort → result → final answer',
       r.A.chain === 'task_start,tool_call,tool_result,assistant_text,task_end'
       && r.A.execs.length === 1 && r.A.execs[0][0] === 'lookup' && r.A.execs[0][1] === 'qA'
-      && r.A.requestTools.join(',') === 'lookup' && r.A.toolCallId === 'tA'
+      && r.A.requestTools.join(',') === 'lookup,renew_tool_budget' && r.A.toolCallId === 'tA'
       && r.A.finalText === 'final answer A' && r.A.ended,
       JSON.stringify(r.A));
 
