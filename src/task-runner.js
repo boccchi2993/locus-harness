@@ -159,8 +159,8 @@
 //  admission.
 // ============================================================
 
-const PREPARE_CANCELLED_MESSAGE = '任务已取消，尚未开始模型请求。';
-const SESSION_CHANGED_MESSAGE = '会话已切换，丢弃本次任务的后续结果。';
+const PREPARE_CANCELLED_MESSAGE = 'The task was cancelled before the model request started.';
+const SESSION_CHANGED_MESSAGE = 'The session changed; remaining results from this task were discarded.';
 
 // M2c: the REAL outcome-reason enum of this runner, exported so the public
 // entry's harnessCapabilities() declares the actual taskLifecycle semantics
@@ -368,7 +368,7 @@ export function createTaskRunner(deps) {
       try {
         emit({
           type: 'warning', code: 'task_cleanup_failed',
-          message: '任务收尾回调失败：' + (cleanupFailure && cleanupFailure.message ? cleanupFailure.message : String(cleanupFailure)),
+          message: 'Task cleanup callback failed: ' + (cleanupFailure && cleanupFailure.message ? cleanupFailure.message : String(cleanupFailure)),
         });
       } catch (e) { /* the sink itself is failing; admission is already protected */ }
     }
@@ -465,7 +465,7 @@ export function createTaskRunner(deps) {
       } else if (runError) {
         emitFor(task, {
           type: 'warning', code: 'task_aftermath_failed',
-          message: '任务终止后收尾失败：' + (runError && runError.message ? runError.message : String(runError)),
+          message: 'Task post-processing failed after termination: ' + (runError && runError.message ? runError.message : String(runError)),
         });
       }
       await complete(task, { reason: reason });

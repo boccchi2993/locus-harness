@@ -280,7 +280,7 @@ async function run() {
     const resultEntry = session.history.find((h) => h.role === 'tool_result');
     check('TO7 without the option the marker states the limit and never a file',
       !!resultEntry
-      && resultEntry.content.includes('\n... [truncated 14000 chars in the middle; 本轮工具结果上限：6000 字符] ...\n')
+      && resultEntry.content.includes('\n... [truncated 14000 chars in the middle; Tool result limit for this turn: 6000 characters] ...\n')
       && !resultEntry.content.includes('full output:')
       && !('_outputPath' in resultEntry),
       resultEntry && resultEntry.content.slice(0, 150));

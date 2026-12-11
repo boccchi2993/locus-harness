@@ -1,10 +1,23 @@
 {
-  "name": "locus-harness",
+  "name": "@guanhua097/locus-harness",
   "version": "0.1.0",
-  "private": true,
   "type": "module",
-  "description": "Locus Harness — model-driven agent execution and orchestration: agent loop, model protocol and transport, task lifecycle, approval semantics, capability composition, image capability gate, provider replay validation.",
+  "description": "Model-driven agent harness for creating sessions, running tools, validating provider responses, and streaming execution events.",
   "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/boccchi2993/locus-harness.git"
+  },
+  "homepage": "https://locus-browser-agent-runtime.pages.dev",
+  "keywords": [
+    "locus",
+    "ai-agent",
+    "agent-harness",
+    "model-client",
+    "agent-session",
+    "tool-use",
+    "orchestration"
+  ],
   "engines": {
     "node": ">=20"
   },
@@ -13,8 +26,8 @@
   },
   "files": [
     "src",
-    "LICENSE",
-    "README.md"
+    "README.md",
+    "LICENSE"
   ],
   "scripts": {
     "build": "vite build",

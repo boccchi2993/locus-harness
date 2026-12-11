@@ -57,9 +57,9 @@ const WS_A = { name: 'A' };
 // The exact owner-specified wording (2026-10-31): a wording drift here is
 // a regression — user-facing continue/abort flows depend on it.
 const REMINDER_10 = '[Harness Notice] Remaining tool calls: 10. If the task is unfinished, call the built-in MCP tool `renew_tool_budget` to add 64 tool calls.';
-const ABORT = (n) => '已达到本任务的工具调用上限（' + n + ' 次），任务已暂停。发送“继续”可以在同一对话里接着做；也可以在设置中调高上限。';
-const TRUNCATED_ARGS = '工具调用参数不完整：本轮输出达到了输出上限（max_tokens），参数被截断。'
-  + '请把大文件分多次写入（每次一个较小的文件或片段），或在设置中调高“单次回复输出上限”。';
+const ABORT = (n) => 'Tool-call limit reached for this task（' + n + ' calls). The task is paused. Send “continue” to resume in the same conversation, or increase the limit in Settings.';
+const TRUNCATED_ARGS = 'Tool-call arguments are incomplete because the response reached the max_tokens output limit.'
+  + ' Write large files in smaller pieces (one file or section at a time), or increase the per-response output limit in Settings.';
 const isReminder = (e) => e.type === 'tool_result' && String(e.output).includes('[Harness Notice]');
 const NO_KEYS = 'invalid tool arguments for bash: expected {"input": "<shell command string>"}. Received top-level keys and types: (none; received null).';
 
@@ -118,7 +118,7 @@ async function run() {
     await session.run('task', { workspace: WS_A });
     const entry = session.history.find((h) => h.role === 'user' && String(h.content).includes('<tool_result>'));
     check('TL3 the configured result cap truncates and the marker states the actual limit',
-      !!entry && entry.content.includes('\n... [truncated 2000 chars in the middle; 本轮工具结果上限：3000 字符] ...\n'),
+      !!entry && entry.content.includes('\n... [truncated 2000 chars in the middle; Tool result limit for this turn: 3000 characters] ...\n'),
       entry && entry.content.slice(0, 220));
   }
 
@@ -198,7 +198,7 @@ async function run() {
     await session.run('task', { workspace: WS_A });
     const entry = session.history.find((h) => h.role === 'user' && String(h.content).includes('<tool_result>'));
     check('TL7 a 50000-token window tightens the result cap to 10000 chars, stated in the marker',
-      !!entry && entry.content.includes('\n... [truncated 10000 chars in the middle; 本轮工具结果上限：10000 字符] ...\n'),
+      !!entry && entry.content.includes('\n... [truncated 10000 chars in the middle; Tool result limit for this turn: 10000 characters] ...\n'),
       entry && entry.content.slice(0, 220));
     let m = 0;
     const { session: s2 } = newSession({

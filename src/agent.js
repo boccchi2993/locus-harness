@@ -160,8 +160,8 @@ function toolOutputNote(path) {
 // 'length', Anthropic stop_reason 'max_tokens' — both surfaced as
 // envelope.truncated) usually cut the JSON of a tool call's arguments.
 // This adds recovery advice to the redacted invalid-arguments diagnostic.
-const TRUNCATED_TOOL_ARGS_ERROR = '工具调用参数不完整：本轮输出达到了输出上限（max_tokens），参数被截断。'
-  + '请把大文件分多次写入（每次一个较小的文件或片段），或在设置中调高“单次回复输出上限”。';
+const TRUNCATED_TOOL_ARGS_ERROR = 'Tool-call arguments are incomplete because the response reached the max_tokens output limit.'
+  + ' Write large files in smaller pieces (one file or section at a time), or increase the per-response output limit in Settings.';
 
 // Effective per-result char limit for a task: the configured cap,
 // tightened to a fifth of a KNOWN context window (chars, the same
@@ -181,15 +181,15 @@ function applySessionLimit(value, fallback, min, max, name, diagnostics) {
   const record = (code, applied, reason) => {
     if (diagnostics) diagnostics.push({
       code: code, setting: name, received: value, applied: applied,
-      message: name + ' 收到 ' + String(value) + '（' + reason + '），已按 ' + applied + ' 生效。',
+      message: name + ' received ' + String(value) + ' (' + reason + '); using ' + applied + ' instead.',
     });
   };
   if (!Number.isInteger(value)) {
-    record('setting_invalid', fallback, '需要整数');
+    record('setting_invalid', fallback, 'must be an integer');
     return fallback;
   }
-  if (value < min) { record('setting_clamped', min, '低于允许下限 ' + min); return min; }
-  if (value > max) { record('setting_clamped', max, '高于允许上限 ' + max); return max; }
+  if (value < min) { record('setting_clamped', min, 'below minimum ' + min); return min; }
+  if (value > max) { record('setting_clamped', max, 'above maximum ' + max); return max; }
   return value;
 }
 
@@ -1120,7 +1120,7 @@ class AgentSession {
     // The truncation marker must state the ACTUAL effective limit (the
     // configured cap, possibly tightened by the context-window share).
     const truncationNote = (path) =>
-      (path ? toolOutputNote(path) + '; ' : '') + '本轮工具结果上限：' + resultLimit + ' 字符';
+      (path ? toolOutputNote(path) + '; ' : '') + 'Tool result limit for this turn: ' + resultLimit + ' characters';
     // Run option toolOutputPath (docs/CONTEXT-MANAGEMENT.md §3.1): a
     // SYNCHRONOUS Product function ({ sequence, toolCallId, toolName }) →
     // absolute path | null naming the file that will serve a truncated
@@ -1151,8 +1151,8 @@ class AgentSession {
         type: 'warning',
         code: sessionChanged() ? 'session_changed' : 'task_cancelled',
         message: sessionChanged()
-          ? '会话已切换，丢弃本次任务的后续结果。'
-          : '任务已取消，丢弃后续结果。',
+          ? 'The session changed; remaining results from this task were discarded.'
+          : 'The task was cancelled; remaining results were discarded.',
       });
     };
     const end = (reason) => emit({ type: 'task_end', reason: reason });
@@ -1241,17 +1241,17 @@ class AgentSession {
         end(reason);
       };
       const budgetExhausted = (note = '') => {
-        pause('budget_exhausted', '已达到本任务的工具调用上限（' + toolBudget.total
-          + ' 次），任务已暂停。发送“继续”可以在同一对话里接着做；也可以在设置中调高上限。' + note);
+        pause('budget_exhausted', 'Tool-call limit reached for this task (' + toolBudget.total
+          + ' calls). The task is paused. Send “continue” to resume in the same conversation, or increase the limit in Settings.' + note);
       };
       const errorPause = () => {
-        pause('consecutive_errors_paused', '已连续 ' + toolBudget.consecutiveErrors
-          + ' 次工具调用失败，任务已暂停。确认新的处理方式后，可以发送“继续”接着做。');
+        pause('consecutive_errors_paused', 'The last ' + toolBudget.consecutiveErrors
+          + ' tool calls failed, so the task is paused. After choosing a recovery approach, send “continue” to resume.');
       };
       const repeatedRenewalEnd = () => {
         emit({
           type: 'error', code: 'tool_budget_renewal_repeated',
-          message: '连续续期申请被驳回，且期间没有业务工具调用，任务已停止。',
+          message: 'Repeated budget renewal requests were rejected without any intervening business tool calls; the task has stopped.',
         });
         end('error');
       };
@@ -1298,7 +1298,7 @@ class AgentSession {
               askCache: imageAskCache,
             });
           } catch (e) {
-            emit({ type: 'error', code: 'image_gate_failed', message: '图片能力判定失败: ' + (e && e.message ? e.message : String(e)) });
+            emit({ type: 'error', code: 'image_gate_failed', message: 'Image capability check failed: ' + (e && e.message ? e.message : String(e)) });
             end('error');
             return;
           }
@@ -1313,7 +1313,7 @@ class AgentSession {
             // image and the model receives the deterministic notice.
             emit({
               type: 'warning', code: 'image_capability_cancelled',
-              message: '图片能力询问已取消，本次图片不会发送给模型。',
+              message: 'The image capability prompt was cancelled; this image will not be sent to the model.',
             });
           }
           try {
@@ -1378,11 +1378,11 @@ class AgentSession {
           // HTTP errors are never resent (unchanged rule). A 400/422 that
           // clearly points at the output budget gets a pointer to the user
           // configuration instead of a retry.
-          let callFailedMessage = '模型调用失败: ' + (e && e.message ? e.message : String(e));
+          let callFailedMessage = 'Model request failed: ' + (e && e.message ? e.message : String(e));
           if (maxTokens !== null && e && e.name === 'HttpError' && (e.status === 400 || e.status === 422)
             && /max_tokens|max_completion_tokens|maximum.*tokens/i.test(
               (e && e.message ? e.message : '') + ' ' + JSON.stringify((e && e.providerError) || {}))) {
-            callFailedMessage += '（当前 max_tokens=' + maxTokens + '，可能超出该模型的上限，请在设置中调低）';
+            callFailedMessage += ' (max_tokens=' + maxTokens + ' may exceed the model limit; lower it in Settings.)';
           }
           emit({ type: 'error', code: 'model_call_failed', message: callFailedMessage });
           end('error');
@@ -1424,7 +1424,7 @@ class AgentSession {
             type: 'warning',
             code: 'model_truncated',
             stopReason: envelope.stopReason || 'length',
-            message: '模型输出达到 token 上限（stop: ' + (envelope.stopReason || 'length') + '），内容可能被截断。',
+            message: 'Model output reached the token limit (stop: ' + (envelope.stopReason || 'length') + ') and may be truncated.',
           });
         }
 
@@ -1455,7 +1455,7 @@ class AgentSession {
             emit({
               type: 'warning',
               code: 'answer_truncated',
-              message: '以上回答在 token 上限处截断，可能不完整。请要求模型继续或细化任务。',
+              message: 'The answer was truncated at the token limit and may be incomplete. Ask the model to continue or narrow the task.',
             });
           }
           await this._persist('onCheckpoint', { frame: assistantFrame, reason: 'assistant_final' });
@@ -1538,8 +1538,8 @@ class AgentSession {
             emit({
               type: 'warning',
               code: 'task_cancelled_committed',
-              message: '任务已取消，停止后续模型调用。以上是取消前已完成的工具执行结果' +
-                '（含已写入/已删除/未持久化信息）；取消不会回滚已提交的更改。',
+              message: 'The task was cancelled; no further model calls will be made. These tool results completed before cancellation' +
+                ' (including writes, deletes, or data not persisted); cancellation does not roll back committed changes.',
             });
             end('cancelled');
             return;
@@ -1608,8 +1608,8 @@ class AgentSession {
           emit({
             type: 'warning',
             code: 'task_cancelled_committed',
-            message: '任务已取消，停止后续模型调用。以上是取消前已完成的工具执行结果'
-              + '（含已写入/已删除/未持久化信息）；取消不会回滚已提交的更改。',
+            message: 'The task was cancelled; no further model calls will be made. These tool results completed before cancellation'
+              + ' (including writes, deletes, or data not persisted); cancellation does not roll back committed changes.',
           });
           end('cancelled');
         };
@@ -1639,7 +1639,7 @@ class AgentSession {
             }
             if (businessCount > toolBudget.remaining) {
               await finishOrDiscard(i, 'not executed: insufficient tool budget for the batch',
-                () => budgetExhausted('本批 ' + (nativeCalls.length - i) + ' 个工具调用未执行。'));
+                () => budgetExhausted('Batch: ' + (nativeCalls.length - i) + ' tool calls were not executed.'));
               return;
             }
           }
@@ -1681,7 +1681,7 @@ class AgentSession {
       if (isAgentPersistenceFailure(e)) {
         emit({
           type: 'error', code: 'persistence_write_failed',
-          message: '持久化失败，本轮任务未完成：' + (e && e.message ? e.message : String(e)),
+          message: 'Persistence failed; this task did not finish: ' + (e && e.message ? e.message : String(e)),
         });
         end('persistence_error');
         return;

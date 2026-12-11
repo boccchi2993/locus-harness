@@ -309,8 +309,8 @@ async function run() {
       && tr.success === false, JSON.stringify(tr));
     check('S12c cancel note does not claim rollback',
       events.some((e) => e.type === 'warning' && e.code === 'task_cancelled_committed'
-        && e.message.includes('不会回滚'))
-      && !events.some((e) => e.message && e.message.includes('丢弃后续结果')), evTypes(events));
+        && e.message.includes('does not roll back'))
+      && !events.some((e) => e.message && e.message.includes('remaining results were discarded')), evTypes(events));
     check('S12d commit report recorded in history (same session continues)',
       session.history.length === 3
       && session.history[2].content.includes('<tool_result>')
@@ -725,7 +725,7 @@ async function run() {
     check('N7 total executions bounded by the pinned cap 32 across batches (6×5=30, 7th batch refused)',
       execs === 30, 'execs=' + execs);
     check('N7b budget_exhausted warning + task_end, no partial batch',
-      events.some((e) => e.type === 'warning' && e.code === 'budget_exhausted' && e.message.includes('未执行'))
+      events.some((e) => e.type === 'warning' && e.code === 'budget_exhausted' && e.message.includes('were not executed'))
       && events.some((e) => e.type === 'task_end' && e.reason === 'budget_exhausted'), evTypes(events));
   }
 
@@ -900,7 +900,7 @@ async function run() {
     const err4 = events.find((e) => e.type === 'error' && e.code === 'model_call_failed');
     check('MT4 oversized-budget 400 hints at the setting, no resend', !!err4
       && err4.message.includes('max_tokens=8192')
-      && err4.message.includes('请在设置中调低')
+      && err4.message.includes('lower it in Settings')
       && err4.message.includes('max_tokens is too large')
       && calls4 === 1, JSON.stringify(err4 && err4.message) + ' calls=' + calls4);
 

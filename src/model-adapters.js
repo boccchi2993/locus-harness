@@ -656,12 +656,12 @@ const OpenAIAdapter = {
       // A tool-only response (zero visible text) is a VALID response.
       if (content || toolCalls.length) return envelope;
       if (choice.finish_reason === 'length') {
-        throw makeParseError('模型在生成可见回答前达到 token 上限（finish_reason: length）');
+        throw makeParseError('The model reached the token limit before producing visible text (finish_reason: length).');
       }
-      throw makeParseError('响应中没有可见文本内容（finish_reason: ' + (choice.finish_reason || 'unknown') + '）');
+      throw makeParseError('The response contains no visible text (finish_reason: ' + (choice.finish_reason || 'unknown') + ').');
     }
     if (data.error) throw makeParseError(data.error.message || JSON.stringify(data.error));
-    throw makeParseError('响应格式不符合预期');
+    throw makeParseError('The response format is invalid.');
   },
 
   // Only an explicit request-validation rejection of the tools payload
@@ -811,7 +811,7 @@ const AnthropicAdapter = {
       if (data.error) {
         throw makeParseError(data.error.message || data.error.type || JSON.stringify(data.error));
       }
-      throw makeParseError('响应中没有可见文本内容');
+      throw makeParseError('The response contains no visible text.');
     }
 
     // content is a block array. Visible text blocks become `content`;
@@ -849,9 +849,9 @@ const AnthropicAdapter = {
     // A tool-only response (zero visible text) is a VALID response.
     if (text || toolCalls.length) return envelope;
     if (data.stop_reason === 'max_tokens') {
-      throw makeParseError('模型在生成可见回答前达到 token 上限（stop_reason: max_tokens）');
+      throw makeParseError('The model reached the token limit before producing visible text (stop_reason: max_tokens).');
     }
-    throw makeParseError('响应中没有可见文本内容（stop_reason: ' + (data.stop_reason || 'unknown') + '）');
+    throw makeParseError('The response contains no visible text (stop_reason: ' + (data.stop_reason || 'unknown') + ').');
   },
 
   // Only an explicit request-validation rejection of the tools payload
