@@ -1,5 +1,20 @@
 # locus-harness
 
+```bash
+npm install @guanhua097/locus-harness
+# Optional browser execution substrate:
+npm install locus-runtime
+```
+
+**Release status:** these are the approved npm names. Public-registry installation
+has not yet been verified for this documentation revision; run these commands
+after release or use the release owner's candidate tarballs. The repository name
+remains `locus-harness`; use `@guanhua097/locus-harness` for npm and ESM imports.
+
+```js
+import { createModelClient, createAgentSession } from '@guanhua097/locus-harness';
+```
+
 Locus Harness is the headless orchestration core for model-driven agents in
 web applications. This framework-free ES module provides agent sessions,
 task lifecycle, provider adapters and SSE streaming, approvals, capability
@@ -35,7 +50,7 @@ Product store/persistence/tools routing, IDB/OPFS. Tools arrive through an injec
 through injected storage ports, image bytes through an image-input port, telemetry
 through an injected sink.
 
-## Public surface (import from `'locus-harness'`)
+## Public surface (import from `'@guanhua097/locus-harness'`)
 
 The package exposes exactly one entry (`.`). Grouped exports:
 
@@ -180,5 +195,9 @@ The split-closeout baseline has 18 unit suites and a built standalone Harness
 browser host. Browser tests require Chrome. The independent tarball consumer uses
 its own installation and build; see [coverage](docs/TEST-COVERAGE-MAP.md) and
 [verification](docs/M3B-VERIFICATION.md). Model traffic in these gates uses fakes.
-The package is private and is not published to npm; consume a packed tarball or
-an exact Git commit, importing only from `locus-harness`.
+For a complete runnable OPFS + host `/api/chat` integration with model SSE and
+agent events, see the [headless embedding example](https://github.com/boccchi2993/locus-product#embed-headlessly-in-your-own-web-app).
+Import only from `@guanhua097/locus-harness`; use candidate tarballs before the
+public release. The custom model transport returns a Fetch `Response`, while
+`createAgentSession` receives `modelClient: (body, opts) => client.call(body, opts)`
+and an explicit `toolPort` with `definitions()` and `execute()`.
