@@ -2,7 +2,7 @@
 // consumer's own BUILD of the packaged locus-harness tarball.
 // Proves the packaged public entry end to end: gates A–J. The consumer
 // installs the real tarball into ITS OWN node_modules and imports ONLY
-// 'locus-harness'; this driver asserts behavior and the loaded-resource
+// '@guanhua097/locus-harness'; this driver asserts behavior and the loaded-resource
 // boundary on the built artifact.
 // Run: node tests/e2e-consumer.cjs  (CONSUMER_URL or the default preview URL)
 const fs = require('fs/promises');

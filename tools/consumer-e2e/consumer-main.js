@@ -1,5 +1,5 @@
 // locus-harness TARBALL CONSUMER (M3b acceptance gates A–J).
-// Imports ONLY the public package entry — 'locus-harness' — never the
+// Imports ONLY the public package entry — '@guanhua097/locus-harness' — never the
 // checkout's src/. Model/tool/persistence implementations are scripted
 // fakes; the validators, adapters, client, runner, sessions, gate and
 // composition core under test are the REAL packaged implementations.
@@ -17,7 +17,7 @@ import {
   validateCapabilityDescriptor, validatePluginDescriptor, validateSkillDescriptor,
   validateMcpDescriptor, skillInstancePath, SKILL_INSTANCE_ROOT,
   SKILL_INSTANCE_MARKER, SKILL_INSTANCE_MAX_BYTES, sha256Hex,
-} from 'locus-harness';
+} from '@guanhua097/locus-harness';
 import { runLifecycleScenario } from './lifecycle-scenario.js';
 
 const errors = [];

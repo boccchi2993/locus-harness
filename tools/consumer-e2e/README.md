@@ -4,7 +4,7 @@ These files are the SOURCE of the out-of-checkout tarball consumer used by
 CI (`out-of-checkout tarball consumer` job): CI copies them under
 `RUNNER_TEMP`, installs the packed `locus-harness` tarball there, builds the
 page with the consumer's own Vite from the public entry import only
-(`import … from 'locus-harness'`), and drives acceptance gates A–J+K in
+(`import … from '@guanhua097/locus-harness'`), and drives acceptance gates A–J+K in
 headless Chrome over the built artifact, then the lifecycle fault
 self-proof on the SAME build.
 

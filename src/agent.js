@@ -1242,7 +1242,7 @@ class AgentSession {
       };
       const budgetExhausted = (note = '') => {
         pause('budget_exhausted', 'Tool-call limit reached for this task (' + toolBudget.total
-          + ' calls). The task is paused. Send “continue” to resume in the same conversation, or increase the limit in Settings.' + note);
+          + ' calls). The task is paused. Send “continue” to resume in the same conversation, or increase the limit in Settings.' + (note ? ' ' + note : ''));
       };
       const errorPause = () => {
         pause('consecutive_errors_paused', 'The last ' + toolBudget.consecutiveErrors

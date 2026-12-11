@@ -254,6 +254,12 @@ async function run() {
   queue.push(ANTHROPIC_OK);
   await client.verify();
   check('L verifyConnection max_tokens is 1024', calls[0].body.max_tokens === 1024, 'max_tokens=' + calls[0].body.max_tokens);
+  check('L2 verification mock prompt is English and asks only for OK',
+    calls[0].body.system === 'Reply only with OK.'
+      && calls[0].body.messages.length === 1
+      && calls[0].body.messages[0].role === 'user'
+      && calls[0].body.messages[0].content === 'OK',
+    JSON.stringify(calls[0].body));
 
   // ---------- M. auto /proxy fallback preserves authoritative relay errors (F08) ----------
   hosted = true; // the old page-level 'https:' state → relay fallback available

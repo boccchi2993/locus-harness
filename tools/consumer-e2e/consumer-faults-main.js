@@ -9,7 +9,7 @@
 // assertions the normal consumer gate (consumer-main.js scenario C) uses.
 // The old C gate (fixed 20 ms wait, release before any boundary assertion)
 // accepted ALL THREE faults; the driver pins that this verdict rejects each.
-import { createTaskRunner } from 'locus-harness';
+import { createTaskRunner } from '@guanhua097/locus-harness';
 import { runLifecycleScenario } from './lifecycle-scenario.js';
 import { FAULT_EXPECTED_KEYS } from './lifecycle-verdict.js';
 

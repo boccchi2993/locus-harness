@@ -57,7 +57,7 @@ const WS_A = { name: 'A' };
 // The exact owner-specified wording (2026-10-31): a wording drift here is
 // a regression — user-facing continue/abort flows depend on it.
 const REMINDER_10 = '[Harness Notice] Remaining tool calls: 10. If the task is unfinished, call the built-in MCP tool `renew_tool_budget` to add 64 tool calls.';
-const ABORT = (n) => 'Tool-call limit reached for this task（' + n + ' calls). The task is paused. Send “continue” to resume in the same conversation, or increase the limit in Settings.';
+const ABORT = (n) => 'Tool-call limit reached for this task (' + n + ' calls). The task is paused. Send “continue” to resume in the same conversation, or increase the limit in Settings.';
 const TRUNCATED_ARGS = 'Tool-call arguments are incomplete because the response reached the max_tokens output limit.'
   + ' Write large files in smaller pieces (one file or section at a time), or increase the per-response output limit in Settings.';
 const isReminder = (e) => e.type === 'tool_result' && String(e.output).includes('[Harness Notice]');

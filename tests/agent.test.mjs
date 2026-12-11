@@ -724,9 +724,11 @@ async function run() {
     await session.run('loop', { workspace: WS_A });
     check('N7 total executions bounded by the pinned cap 32 across batches (6×5=30, 7th batch refused)',
       execs === 30, 'execs=' + execs);
-    check('N7b budget_exhausted warning + task_end, no partial batch',
-      events.some((e) => e.type === 'warning' && e.code === 'budget_exhausted' && e.message.includes('were not executed'))
-      && events.some((e) => e.type === 'task_end' && e.reason === 'budget_exhausted'), evTypes(events));
+    const warning = events.find((e) => e.type === 'warning' && e.code === 'budget_exhausted');
+    check('N7b exact budget warning + task_end, no partial batch',
+      warning && warning.message === 'Tool-call limit reached for this task (32 calls). The task is paused. Send \u201ccontinue\u201d to resume in the same conversation, or increase the limit in Settings. Batch: 5 tool calls were not executed.'
+      && events.some((e) => e.type === 'task_end' && e.reason === 'budget_exhausted'),
+      warning && warning.message + ' | ' + evTypes(events));
   }
 
   // ---------- N8. cancel between batch items: A committed, B/C honestly not executed ----------
