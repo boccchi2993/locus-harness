@@ -355,7 +355,7 @@ async function fetchModelPost(ctx, fetchUrl, headers, body, adapter, opts) {
       if (headerValue(res, 'x-locus-relay')) err.relaySeen = true;
       throw err;
     }
-    if (!data) throw makeParseError('响应不是 JSON');
+    if (!data) throw makeParseError('Response is not valid JSON.');
     const envelope = adapter.parseResponse(data);
     if (!o.onDelta) return envelope;
     try {
@@ -458,7 +458,7 @@ async function runEndpointAttempts(ctx, adapter, headers, requestBody, opts) {
       if (!firstErr) firstErr = e;                // keep the most relevant error
     }
   }
-  throw firstErr || new Error('连接失败');
+  throw firstErr || new Error('Connection failed.');
 }
 
 // ---------- the model client factory (M2b, repository split) ----------
@@ -560,7 +560,7 @@ export function createModelClient(opts) {
       model: config.model || 'deepseek-flash',
       // Reasoning models may spend tokens on thinking before emitting OK.
       max_tokens: 1024,
-      system: '只回复 OK。',
+      system: 'Reply only with OK.',
       messages: [{ role: 'user', content: 'OK' }],
     };
     return callText(body);

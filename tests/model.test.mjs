@@ -231,13 +231,13 @@ async function run() {
   queue.push({ status: 200, json: { content: [{ type: 'thinking', thinking: '...' }] } });
   let jeErr = null;
   try { await client.callText(body); } catch (e) { jeErr = e; }
-  check('J-E no visible text error', jeErr && jeErr.message.includes('响应中没有可见文本内容'), jeErr && jeErr.message);
+  check('J-E no visible text error', jeErr && jeErr.message.includes('no visible text'), jeErr && jeErr.message);
 
   // J-E2: no visible text + stop_reason max_tokens → hint included
   queue.push({ status: 200, json: { content: [{ type: 'thinking', thinking: '...' }], stop_reason: 'max_tokens' } });
   let je2Err = null;
   try { await client.callText(body); } catch (e) { je2Err = e; }
-  check('J-E2 max_tokens hint', je2Err && je2Err.message.includes('token 上限'), je2Err && je2Err.message);
+  check('J-E2 max_tokens hint', je2Err && je2Err.message.includes('token limit'), je2Err && je2Err.message);
 
   // J-F: string content compatibility
   queue.push({ status: 200, json: { content: 'OK' } });
@@ -254,6 +254,12 @@ async function run() {
   queue.push(ANTHROPIC_OK);
   await client.verify();
   check('L verifyConnection max_tokens is 1024', calls[0].body.max_tokens === 1024, 'max_tokens=' + calls[0].body.max_tokens);
+  check('L2 verification mock prompt is English and asks only for OK',
+    calls[0].body.system === 'Reply only with OK.'
+      && calls[0].body.messages.length === 1
+      && calls[0].body.messages[0].role === 'user'
+      && calls[0].body.messages[0].content === 'OK',
+    JSON.stringify(calls[0].body));
 
   // ---------- M. auto /proxy fallback preserves authoritative relay errors (F08) ----------
   hosted = true; // the old page-level 'https:' state → relay fallback available
@@ -285,7 +291,7 @@ async function run() {
   let nErr = null;
   try { await client.callText(body); } catch (e) { nErr = e; }
   check('N1 reasoning-only + length → parse error mentioning token limit',
-    nErr && nErr.message.includes('token 上限'), nErr && nErr.message);
+    nErr && nErr.message.includes('token limit'), nErr && nErr.message);
   check('N1b exactly 1 request (no second endpoint attempt)', calls.length === 1, 'calls=' + calls.length);
 
   reset('https://api.deepseek.com');
@@ -299,7 +305,7 @@ async function run() {
   queue.push({ status: 200, rawText: '<html>not json</html>' });
   let n3Err = null;
   try { await client.callText(body); } catch (e) { n3Err = e; }
-  check('N3 non-JSON 200 → parse error, no retry', n3Err && n3Err.message === '响应不是 JSON' && calls.length === 1,
+  check('N3 non-JSON 200 → parse error, no retry', n3Err && n3Err.message === 'Response is not valid JSON.' && calls.length === 1,
     (n3Err && n3Err.message) + ' calls=' + calls.length);
 
   // ---------- O. structured envelope (MODEL-PROTOCOL) ----------

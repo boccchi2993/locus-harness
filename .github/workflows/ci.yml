@@ -38,7 +38,7 @@ jobs:
       - name: pack + content check
         run: |
           npm pack
-          CONTENT=$(tar -tzf locus-harness-*.tgz)
+          CONTENT=$(tar -tzf guanhua097-locus-harness-0.1.0.tgz)
           echo "$CONTENT"
           echo "$CONTENT" | grep -q 'package/src/index.js'
           echo "$CONTENT" | grep -q 'package/LICENSE'
@@ -83,7 +83,7 @@ jobs:
         run: |
           CONSUMER_DIR="${{ runner.temp }}/locus-harness-consumer-e2e"
           mkdir -p "$CONSUMER_DIR"
-          cp locus-harness-*.tgz "$CONSUMER_DIR/locus-harness.tgz"
+          cp guanhua097-locus-harness-0.1.0.tgz "$CONSUMER_DIR/guanhua097-locus-harness-0.1.0.tgz"
           cp tools/consumer-e2e/package.json "$CONSUMER_DIR/"
           cp tools/consumer-e2e/index.html "$CONSUMER_DIR/"
           cp tools/consumer-e2e/faults.html "$CONSUMER_DIR/"
@@ -110,9 +110,9 @@ jobs:
           node -e "
           const { createRequire } = require('module');
           const req = createRequire(process.cwd() + '/index.js');
-          const entry = req.resolve('locus-harness');
+          const entry = req.resolve('@guanhua097/locus-harness');
           console.log('resolved entry:', entry);
-          if (!entry.includes(process.cwd().replace(/\\\\/g, '/') + '/node_modules/locus-harness/')) {
+          if (!entry.includes(process.cwd().replace(/\\\\/g, '/') + '/node_modules/@guanhua097/locus-harness/')) {
             console.error('package did not resolve inside the consumer node_modules'); process.exit(1);
           }
           "

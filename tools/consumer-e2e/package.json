@@ -7,7 +7,7 @@
     "build": "vite build"
   },
   "dependencies": {
-    "locus-harness": "./locus-harness.tgz"
+    "@guanhua097/locus-harness": "./guanhua097-locus-harness-0.1.0.tgz"
   },
   "devDependencies": {
     "vite": "^6.0.7"
